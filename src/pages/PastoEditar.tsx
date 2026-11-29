@@ -76,6 +76,15 @@ function parseOptionalNumber(value: string) {
   };
 }
 
+function emptyInfrastructure(): InfraestruturaPasto {
+  return {
+    cochos: { quantidade: 0, tipo: "", estado: "bom" },
+    bebedouros: { quantidade: 0, tipo: "", estado: "bom" },
+    saleiros: { quantidade: 0, tipo: "", estado: "bom" },
+    cerca: { tipo: "", estado: "bom", comprimento_metros: 0 },
+  };
+}
+
 const PastoEditar = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -103,12 +112,7 @@ const PastoEditar = () => {
   const [observacoes, setObservacoes] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [infraAlterada, setInfraAlterada] = useState(false);
-  const [infra, setInfra] = useState<InfraestruturaPasto>({
-    cochos: { quantidade: 0, tipo: "", estado: "bom" },
-    bebedouros: { quantidade: 0, tipo: "", estado: "bom" },
-    saleiros: { quantidade: 0, tipo: "", estado: "bom" },
-    cerca: { tipo: "", estado: "bom", comprimento_metros: 0 },
-  });
+  const [infra, setInfra] = useState<InfraestruturaPasto>(emptyInfrastructure);
 
   useEffect(() => {
     if (!pasto) return;
@@ -132,6 +136,8 @@ const PastoEditar = () => {
       const { curral: _legacyCurral, ...infraLocalPasto } =
         pasto.infraestrutura;
       setInfra(infraLocalPasto);
+    } else {
+      setInfra(emptyInfrastructure());
     }
     setInfraAlterada(false);
     setLoadedKey(currentKey);
