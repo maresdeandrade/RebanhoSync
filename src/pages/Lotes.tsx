@@ -1,4 +1,5 @@
 import { useLiveQuery } from "dexie-react-hooks";
+import { useMemo } from "react";
 import { Beef, Layers, Plus, Upload } from "lucide-react";
 import { Link, useNavigate } from "react-router-dom";
 
@@ -12,8 +13,12 @@ import { Button } from "@/components/ui/button";
 import { db } from "@/lib/offline/db";
 import { useLotes } from "@/hooks/useLotes";
 import type { Lote } from "@/lib/offline/types";
+import { useAuth } from "@/hooks/useAuth";
+import { useOccupancyData } from "@/features/occupancy/useOccupancyData";
+import { presentObservedOccupancyPerformance } from "@/features/occupancy/observedOccupancyPerformanceAdapter";
+import type { OccupancyPerformanceAggregate } from "@/lib/occupancy/occupancyPerformance";
 
-function LoteCard({ lote }: { lote: Lote }) {
+function LoteCard({ lote, performance }: { lote: Lote; performance?: OccupancyPerformanceAggregate }) {
   const pasto = useLiveQuery(
     () => (lote.pasto_id ? db.state_pastos.get(lote.pasto_id) : null),
     [lote.pasto_id],
@@ -30,10 +35,7 @@ function LoteCard({ lote }: { lote: Lote }) {
     typeof lote.payload?.tipo === "string" && lote.payload.tipo.trim()
       ? lote.payload.tipo
       : "Agrupamento";
-  const pesoMedio =
-    typeof lote.payload?.peso_medio_kg === "number"
-      ? `${Math.round(lote.payload.peso_medio_kg)} kg`
-      : "-";
+  const observedWeight = presentObservedOccupancyPerformance(performance);
 
   return (
     <Link
@@ -61,11 +63,12 @@ function LoteCard({ lote }: { lote: Lote }) {
         </div>
         <div className="min-w-0 sm:col-auto">
           <p className="text-xs font-semibold uppercase text-muted-foreground">
-            Peso medio
+            Peso final observado
           </p>
-          <p className="mt-1 truncate text-lg font-semibold tabular-nums text-foreground">
-            {pesoMedio}
+          <p className="mt-1 text-base font-semibold tabular-nums text-foreground">
+            {observedWeight.finalWeightKg == null ? (observedWeight.status.status === "bloqueado" ? "Conflito factual" : "Dados indisponíveis") : `${observedWeight.finalWeightKg.toFixed(1)} kg`}
           </p>
+          {observedWeight.finalWeightKg != null ? <p className="text-xs text-muted-foreground">Cobertura parcial</p> : null}
         </div>
         <div className="col-span-2 min-w-0 sm:col-span-1">
           <p className="text-xs font-semibold uppercase text-muted-foreground">
@@ -90,6 +93,19 @@ function LoteCard({ lote }: { lote: Lote }) {
 const Lotes = () => {
   const navigate = useNavigate();
   const lotes = useLotes();
+  const { activeFarmId } = useAuth();
+  const initialReferenceDate = useMemo(() => new Date().toISOString(), []);
+  const factualReferenceDate = useLiveQuery(async () => {
+    if (!activeFarmId) return null;
+    await Promise.all([
+      db.event_eventos.where("fazenda_id").equals(activeFarmId).count(),
+      db.event_eventos_pesagem.where("fazenda_id").equals(activeFarmId).count(),
+      db.event_eventos_movimentacao.where("fazenda_id").equals(activeFarmId).count(),
+    ]);
+    return new Date().toISOString();
+  }, [activeFarmId]);
+  const referenceDate = factualReferenceDate ?? initialReferenceDate;
+  const { observedLotPerformanceById } = useOccupancyData(activeFarmId ?? "", referenceDate);
 
   const totalAnimais = useLiveQuery(async () => {
     if (!lotes?.length) return 0;
@@ -173,11 +189,11 @@ const Lotes = () => {
           <SectionHeader
             level={2}
             title="Agrupamentos de animais"
-            description="Visao dos lotes com peso medio, pasto alocado e reprodutores vinculados"
+            description="Visao dos lotes com peso observado, pasto alocado e reprodutores vinculados"
           />
           <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
             {lotes.map((lote) => (
-              <LoteCard key={lote.id} lote={lote} />
+              <LoteCard key={lote.id} lote={lote} performance={lote.fazenda_id === activeFarmId && observedLotPerformanceById.get(lote.id)?.fazendaId === activeFarmId ? observedLotPerformanceById.get(lote.id) : undefined} />
             ))}
           </div>
         </section>

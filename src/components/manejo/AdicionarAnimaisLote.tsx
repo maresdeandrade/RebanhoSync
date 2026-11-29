@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { Search } from "lucide-react";
 
@@ -27,6 +27,7 @@ import { FormSection } from "@/components/ui/form-section";
 import { Input } from "@/components/ui/input";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { showSuccess, showError } from "@/utils/toast";
+import { useAuth } from "@/hooks/useAuth";
 
 interface AdicionarAnimaisLoteProps {
   lote: {
@@ -40,20 +41,17 @@ interface AdicionarAnimaisLoteProps {
 }
 
 function isEligibleForLotMovement(animal: Animal | undefined, lote: AdicionarAnimaisLoteProps["lote"]): animal is Animal {
-  return Boolean(animal && animal.fazenda_id === lote.fazenda_id && !animal.deleted_at && animal.lote_id !== lote.id);
+  return Boolean(animal && animal.fazenda_id === lote.fazenda_id && animal.status === "ativo" && !animal.deleted_at && animal.lote_id !== lote.id);
 }
 
-async function prepareSelectedLotMovements(selectedAnimais: Set<string>, animais: Animal[], lote: AdicionarAnimaisLoteProps["lote"], now: string) {
-  const animaisPorId = new Map(
-    animais.map((animal) => [animal.id, animal]),
-  );
+async function prepareSelectedLotMovements(selectedAnimais: Set<string>, lote: AdicionarAnimaisLoteProps["lote"], now: string) {
+  const animals = await db.state_animais.bulkGet([...selectedAnimais]);
   const ops: OperationInput[] = [];
   const processedAnimalIds: string[] = [];
 
-  for (const animalId of selectedAnimais) {
-    const animal =
-      animaisPorId.get(animalId) ?? (await db.state_animais.get(animalId));
+  for (const animal of animals) {
     if (!isEligibleForLotMovement(animal, lote)) continue;
+    const animalId = animal.id;
 
     const built = buildEventGesture({
       dominio: "movimentacao",
@@ -79,6 +77,9 @@ export function AdicionarAnimaisLote({
   onOpenChange,
   onSuccess,
 }: AdicionarAnimaisLoteProps) {
+  const { activeFarmId } = useAuth();
+  const activeFarmRef = useRef(activeFarmId);
+  activeFarmRef.current = activeFarmId;
   const [search, setSearch] = useState("");
   const [selectedAnimais, setSelectedAnimais] = useState<Set<string>>(
     new Set(),
@@ -90,12 +91,10 @@ export function AdicionarAnimaisLote({
       db.state_animais
         .filter(
           (animal) =>
-            animal.fazenda_id === lote.fazenda_id &&
-            (!animal.deleted_at || animal.deleted_at === null) &&
-            animal.lote_id !== lote.id,
+            activeFarmId === lote.fazenda_id && isEligibleForLotMovement(animal, lote),
         )
         .toArray(),
-    [lote.fazenda_id, lote.id],
+    [activeFarmId, lote.fazenda_id, lote.id],
   );
   const regulatorySurfaceSource = useLiveQuery(
     () => loadRegulatorySurfaceSource(lote.fazenda_id),
@@ -104,6 +103,7 @@ export function AdicionarAnimaisLote({
 
   const animaisFiltrados =
     animais?.filter((animal) =>
+      activeFarmId === lote.fazenda_id && isEligibleForLotMovement(animal, lote) &&
       animal.identificacao?.toLowerCase().includes(search.toLowerCase()),
     ) || [];
   const complianceBlockReason = useMovementComplianceWarning(regulatorySurfaceSource);
@@ -130,28 +130,36 @@ export function AdicionarAnimaisLote({
     }
 
     setIsSubmitting(true);
-    const now = new Date().toISOString();
-
-    const { ops, processedAnimalIds } = await prepareSelectedLotMovements(selectedAnimais, animais ?? [], lote, now);
-
-    if (ops.length === 0) {
-      showError(
-        "Nenhum animal elegivel para movimentacao.",
-      );
-      setIsSubmitting(false);
-      return;
-    }
-
     try {
-      await createGesture(lote.fazenda_id, ops);
+      const destination = await db.state_lotes.get(lote.id);
+      if (activeFarmRef.current !== lote.fazenda_id || !destination || destination.fazenda_id !== lote.fazenda_id || destination.status !== "ativo" || destination.deleted_at) {
+        showError("Lote de destino indisponível ou inativo.");
+        return;
+      }
+      const { ops, processedAnimalIds } = await prepareSelectedLotMovements(selectedAnimais, lote, new Date().toISOString());
+      if (ops.length === 0) {
+        showError("Nenhum animal elegivel para movimentacao.");
+        return;
+      }
+      await createGesture(lote.fazenda_id, ops, {
+        enforceOperationalMovementEligibility: true,
+        validateContext: () => {
+          if (activeFarmRef.current !== lote.fazenda_id) throw new Error("MOVEMENT_FARM_CHANGED");
+        },
+      });
+      const skipped = selectedAnimais.size - processedAnimalIds.length;
       showSuccess(
-        `Movimentação de ${processedAnimalIds.length} animal(is) para ${lote.nome} registrada localmente; aguardando confirmação do servidor.`,
+        `Movimentação de ${processedAnimalIds.length} animal(is) para ${lote.nome} registrada localmente; aguardando confirmação do servidor.${skipped ? ` ${skipped} animal(is) não elegível(is) não foram incluídos.` : ""}`,
       );
       setSelectedAnimais(new Set());
       setSearch("");
       onSuccess();
       onOpenChange(false);
     } catch (error: unknown) {
+      if (error instanceof Error && ["MOVEMENT_OPERATIONAL_ELIGIBILITY_CHANGED", "MOVEMENT_LOCAL_SNAPSHOT_CHANGED_RESUBMIT"].includes(error.message)) {
+        showError("A elegibilidade mudou. Revise a seleção e tente novamente.");
+        return;
+      }
       if (error instanceof EventValidationError) {
         showError(
           error.issues[0]?.message ?? "Dados invalidos para movimentacao.",
