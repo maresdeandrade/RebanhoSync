@@ -4,14 +4,37 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import { finishV3Http, requireLocalImages } from './helpers/v3-http-cleanup.mjs';
+import { beginV3Run, localContext, recoverV3Runs } from './helpers/v3-run-registry.mjs';
 const label = 'rebanhosync.v3.http.run';
 const run = randomUUID();
 const prefix = `rebanhosync-v3-http-${run.slice(0,8)}`;
-const docker = (args, options = {}) => execFileSync('docker', args, { encoding:'utf8', stdio:['pipe','pipe','pipe'], maxBuffer:8*1024*1024, ...options }).trim();
+const cleanDockerEnv = env => { const copy = { ...env }; delete copy.DOCKER_HOST; delete copy.DOCKER_CONTEXT; return copy; };
+const rawDocker = (args, options = {}) => execFileSync('docker', args, { encoding:'utf8', stdio:['pipe','pipe','pipe'], timeout:(args[0] === '--host' ? args[2] : args[0]) === 'exec' ? undefined : 30000, maxBuffer:8*1024*1024, ...options, env:cleanDockerEnv(options.env ?? process.env) }).trim();
+const local = localContext(rawDocker);
+let owner;
+const docker = (args, options = {}) => {
+  const mutating = args[0] === 'create' || args[0] === 'start' || (args[0] === 'network' && args[1] === 'create');
+  const dependent = mutating || args[0] === 'exec';
+  if (owner && mutating) owner.uncertain(true);
+  if (owner && dependent) owner.dependency(1);
+  let result;
+  try { result = rawDocker(['--host', local.endpoint, ...args], options); }
+  catch (error) {
+    if (owner && dependent && Number.isInteger(error.status) && !error.signal) owner.dependency(-1);
+    throw error;
+  }
+  if (owner && dependent) owner.dependency(-1);
+  if (owner && mutating) owner.uncertain(false);
+  return result;
+};
+const images = {
+  db: 'public.ecr.aws/supabase/postgres:17.6.1.167', rest: 'public.ecr.aws/supabase/postgrest:v16.2',
+  auth: 'public.ecr.aws/supabase/gotrue:v2.196.0', edge: 'public.ecr.aws/supabase/edge-runtime:v1.74.3',
+};
 const secret = randomBytes(48).toString('hex');
 const password = randomBytes(32).toString('hex');
 const jwt = (claims) => {
@@ -20,14 +43,12 @@ const jwt = (claims) => {
   return `${head}.${body}.${createHmac('sha256',secret).update(`${head}.${body}`).digest('base64url')}`;
 };
 const anon = jwt({role:'anon'}), service = jwt({role:'service_role'});
-const created = [];
 const delay = ms => new Promise(r=>setTimeout(r,ms));
 const db = `${prefix}-db`, auth = `${prefix}-auth`, rest = `${prefix}-rest`, edge = `${prefix}-edge`, gateway = `${prefix}-gateway`;
 const sql = (input,user='postgres') => docker(['exec','-i',db,'psql','-XqAt','-U',user,'-d','postgres','-v','ON_ERROR_STOP=1'],{input});
 const create = (name,image,env={},extra=[],command=[]) => {
-  const id = docker(['create','--name',name,'--network',prefix,'--label',`${label}=${run}`,
+  const id = docker(['create','--rm','--pull=never','--restart=no','--name',name,'--network',prefix,'--label',`${label}=${run}`,
     ...Object.keys(env).flatMap(k=>['--env',k]),...extra,image,...command],{env:{...process.env,...env}});
-  created.push(id);
   docker(['start',id]);
   return id;
 };
@@ -49,27 +70,32 @@ const ready = async (name,check) => {
 };
 
 test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull',async t=>{
-  const dir = mkdtempSync(path.join(tmpdir(),'rebanhosync-v3-http-'));
-  let base;
+  const recovered = await recoverV3Runs(docker, local.fingerprint);
+  if (recovered.length) console.log('V3 recovery:', JSON.stringify(recovered));
+  owner = await beginV3Run(run, 'http', local.fingerprint);
+  const dir = owner.record.directory;
+  let base, failure, dirCreated = false, cleaned = false;
   try {
+    mkdirSync(dir); dirCreated = true; writeFileSync(path.join(dir, '.v3-owner'), run, { flag:'wx' });
+    requireLocalImages(docker, Object.values(images));
     docker(['network','create','--label',`${label}=${run}`,prefix]);
-    create(db,'public.ecr.aws/supabase/postgres:17.6.1.167',{POSTGRES_HOST_AUTH_METHOD:'trust'},['--publish','127.0.0.1::5432']);
+    create(db,images.db,{POSTGRES_HOST_AUTH_METHOD:'trust'},['--publish','127.0.0.1::5432']);
     await ready('postgres',()=>{docker(['exec',db,'pg_isready','-h','127.0.0.1','-U','postgres']);return true;});
     for(const f of readdirSync('supabase/migrations').filter(x=>x.endsWith('.sql')).sort()) sql(readFileSync(`supabase/migrations/${f}`,'utf8'));
     sql(`alter role authenticator password '${password}'; alter role supabase_auth_admin password '${password}';`,'supabase_admin');
     const gatewayCode = `Deno.serve({port:9000},async req=>{ const u=new URL(req.url); const match=u.pathname.startsWith('/auth/v1')?['/auth/v1','${auth}:9999']:u.pathname.startsWith('/rest/v1')?['/rest/v1','${rest}:3000']:['/functions/v1','${edge}:9000']; const target='http://'+match[1]+u.pathname.slice(match[0].length)+u.search; try {return await fetch(new Request(target,req));} catch {return new Response('Fixture dependency unavailable',{status:502});} });`;
     writeFileSync(path.join(dir,'index.ts'),gatewayCode);
-    create(rest,'public.ecr.aws/supabase/postgrest:v16.2',{
+    create(rest,images.rest,{
       PGRST_DB_URI:`postgres://authenticator:${password}@${db}:5432/postgres`,PGRST_DB_SCHEMAS:'public',PGRST_DB_ANON_ROLE:'anon',PGRST_JWT_SECRET:secret,PGRST_DB_EXTRA_SEARCH_PATH:'public,extensions',
     });
-    create(auth,'public.ecr.aws/supabase/gotrue:v2.196.0',{
+    create(auth,images.auth,{
       GOTRUE_API_HOST:'0.0.0.0',GOTRUE_API_PORT:'9999',API_EXTERNAL_URL:`http://${gateway}:9000/auth/v1`,
       GOTRUE_DB_DRIVER:'postgres',GOTRUE_DB_DATABASE_URL:`postgres://supabase_auth_admin:${password}@${db}:5432/postgres`,
       GOTRUE_SITE_URL:'http://localhost',GOTRUE_JWT_SECRET:secret,GOTRUE_JWT_EXP:'3600',GOTRUE_JWT_AUD:'authenticated',GOTRUE_JWT_DEFAULT_GROUP_NAME:'authenticated',GOTRUE_JWT_ADMIN_ROLES:'service_role',
       GOTRUE_EXTERNAL_EMAIL_ENABLED:'true',GOTRUE_MAILER_AUTOCONFIRM:'true',GOTRUE_RATE_LIMIT_EMAIL_SENT:'100',
     });
-    create(gateway,'public.ecr.aws/supabase/edge-runtime:v1.74.3',{},['--publish','127.0.0.1::9000','--mount',`type=bind,src=${dir},dst=/main,readonly`],['start','--main-service','/main']);
-    create(edge,'public.ecr.aws/supabase/edge-runtime:v1.74.3',{
+    create(gateway,images.edge,{},['--publish','127.0.0.1::9000','--mount',`type=bind,src=${dir},dst=/main,readonly`],['start','--main-service','/main']);
+    create(edge,images.edge,{
       SUPABASE_URL:`http://${gateway}:9000`,SUPABASE_ANON_KEY:anon,SUPABASE_SERVICE_ROLE_KEY:service,
     },['--mount',`type=bind,src=${path.resolve('supabase/functions')},dst=/repo/supabase/functions,readonly`,'--mount',`type=bind,src=${path.resolve('src')},dst=/repo/src,readonly`],['start','--main-service','/repo/supabase/functions/sync-batch']);
     base=port(gateway);
@@ -239,6 +265,8 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
     });
     if(process.env.A05_B04_BASELINE==='1') await t.test('baseline funcional no mesmo stack novo e descartável',()=>{
       sql(`alter role postgres password '${password}'`,'supabase_admin');
+      owner.dependency(1);
+      let finished = false;
       try {
         const output=execFileSync(process.execPath,['scripts/codex/validate-supabase-baseline-functional.mjs'],{
           encoding:'utf8',timeout:120000,env:{...process.env,
@@ -246,19 +274,23 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
             PGPASSWORD:password,ANON_KEY:anon,SERVICE_ROLE_KEY:service,REBANHOSYNC_SKIP_FUNCTIONS_SERVE:'1',REBANHOSYNC_DISPOSABLE_LOCAL_DB:'1',
           },stdio:['ignore','pipe','pipe'],
         });
+        finished = true;
         console.log(output);
       } catch(error) {
+        finished = Number.isInteger(error.status) && !error.signal;
         // Only test labels/errors, never environment or credentials.
         const diagnostic=String(error.stdout??'')+'\n'+String(error.stderr??'');
         throw new Error(diagnostic.replaceAll(secret,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]').replaceAll(password,'[redacted]'));
-      }
+      } finally { if (finished) owner.dependency(-1); }
     });
     console.log('Task-owned HTTP stack verified; all published ports loopback; real Auth/Edge/PostgREST; no existing stack used.');
-  } finally {
-    for(const id of created.reverse()) {
-      const inspect=JSON.parse(docker(['inspect',id]))[0];
-      assert.equal(inspect.Id,id); assert.equal(inspect.Config.Labels[label],run);
-      if(inspect.State.Running) docker(['stop','--time','3',id]);
+  } catch (error) { failure = error; }
+  finally {
+    try {
+      if (owner.record.dependents > 0) throw failure ? new AggregateError([failure, Error('V3_DEPENDENT_INDETERMINATE_PRESERVED')], 'V3_EXECUTION_AND_CLEANUP_FAILED') : Error('V3_DEPENDENT_INDETERMINATE_PRESERVED');
+      finishV3Http(docker, run, prefix, dirCreated ? dir : null, failure); cleaned = true;
     }
+    catch (error) { if (error === failure) cleaned = true; throw error; }
+    finally { await owner.finish(cleaned && !owner.record.uncertain); }
   }
 });

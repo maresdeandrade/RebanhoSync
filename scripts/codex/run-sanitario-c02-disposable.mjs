@@ -1,13 +1,15 @@
 // Opt-in owner of NEW disposable C02 containers. Never adopts an existing name.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
+import { beginV3Run, localContext, recoverV3Runs } from "../../tests/codex/helpers/v3-run-registry.mjs";
+import { requireLocalImages } from "../../tests/codex/helpers/v3-http-cleanup.mjs";
 
 const exec = promisify(execFile);
 const image = "public.ecr.aws/supabase/postgres:17.6.1.167";
@@ -23,11 +25,11 @@ const realDocker = async args => {
 
 export async function withDisposableC02({ scope, run, docker = realDocker,
   artifactDir = mkdtempSync(path.join(tmpdir(), "rebanhosync-c02-run-")),
-  signal, readinessMs = 90000 }) {
+  signal, readinessMs = 90000, runId = randomUUID() }) {
   assert(["p11", "f6"].includes(scope), "C02_SCOPE_REQUIRED");
   assert.equal(typeof run, "function", "C02_HARNESS_REQUIRED");
   signal?.throwIfAborted();
-  const runId = randomUUID();
+  assert.match(runId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, "C02_INVALID_RUN_ID");
   const name = `rebanhosync-c02-${scope}-sql-${BigInt(`0x${runId.replaceAll("-", "")}`)}`;
   const cidfile = path.join(artifactDir, "cid");
   assert(!existsSync(cidfile), "C02_CIDFILE_ALREADY_EXISTS");
@@ -67,7 +69,7 @@ export async function withDisposableC02({ scope, run, docker = realDocker,
     record.status = "running";
     save();
     signal?.throwIfAborted();
-    value = await run({ container: id, name, port, scope, artifactDir });
+    value = await run({ container: id, name, port, scope, artifactDir, runId });
   } catch (error) {
     failure = error;
   } finally {
@@ -106,6 +108,57 @@ export async function withDisposableC02({ scope, run, docker = realDocker,
   return value;
 }
 
+export async function withManagedC02({ scope, run, artifactDir = mkdtempSync(path.join(tmpdir(), "rebanhosync-c02-run-")), signal }) {
+  console.log(`C02 lifecycle diagnostics: ${artifactDir}`);
+  const cleanEnv = { ...process.env }; delete cleanEnv.DOCKER_HOST; delete cleanEnv.DOCKER_CONTEXT;
+  const raw = args => execFileSync("docker", args, { encoding:"utf8", stdio:["ignore","pipe","pipe"], timeout:30000, env:cleanEnv }).trim();
+  const local = localContext(raw);
+  const syncDocker = args => raw(["--host", local.endpoint, ...args]);
+  const recovered = await recoverV3Runs(syncDocker, local.fingerprint);
+  if (recovered.length) console.log("C02 recovery:", JSON.stringify(recovered));
+  requireLocalImages(syncDocker, [image]);
+  const runId = randomUUID();
+  const owner = await beginV3Run(runId, "c02", local.fingerprint);
+  const docker = async args => {
+    if (["stop", "rm"].includes(args[0]) && owner.record.dependents > 0) throw Error("C02_DEPENDENT_INDETERMINATE_PRESERVED");
+    const mutating = args[0] === "create" || args[0] === "start";
+    const dependent = mutating || args[0] === "exec";
+    if (mutating) owner.uncertain(true);
+    if (dependent) owner.dependency(1);
+    let result;
+    try { result = await exec("docker", ["--host", local.endpoint, ...args], { encoding:"utf8", timeout:15000, maxBuffer:4*1024*1024, env:cleanEnv }); }
+    catch (error) {
+      if (dependent && Number.isInteger(error.code) && !error.killed && !error.signal) owner.dependency(-1);
+      throw error;
+    }
+    if (dependent) owner.dependency(-1);
+    if (mutating) owner.uncertain(false);
+    return args[0] === "logs" ? result.stdout + result.stderr : result.stdout;
+  };
+  let failure, value;
+  try {
+    value = await withDisposableC02({ scope, signal, artifactDir, docker, runId, run: async context => {
+      owner.dependency(1);
+      let finished = false;
+      try {
+        const result = await run({ ...context, dockerHost: local.endpoint, completionProof: () => owner.completionProof() });
+        finished = true; return result;
+      } catch (error) {
+        finished = (Number.isInteger(error.code) || Number.isInteger(error.status)) && !error.signal && !error.killed;
+        throw error;
+      } finally { if (finished) owner.dependency(-1); }
+    } });
+  } catch (error) { failure = error; }
+  finally {
+    let cleaned = false;
+    try { cleaned = JSON.parse(readFileSync(path.join(artifactDir, "run.json"), "utf8")).status === "cleaned"; } catch { /* Preserve indeterminate ownership. */ }
+    try { await owner.finish(cleaned && !owner.record.uncertain); }
+    catch (error) { failure = failure ? new AggregateError([failure, error], "C02_EXECUTION_AND_REGISTRY_FAILED") : error; }
+  }
+  if (failure) throw failure;
+  return value;
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [consent, scope, mode, ...extra] = process.argv.slice(2);
   assert(consent === "--run-local" && ["p11", "f6"].includes(scope) && !extra.length &&
@@ -118,17 +171,21 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   process.once("SIGTERM", interrupt);
   const timeout = setTimeout(() => controller.abort(new Error("C02_EXECUTION_TIMEOUT")), 20 * 60 * 1000);
   const artifactDir = mkdtempSync(path.join(tmpdir(), "rebanhosync-c02-run-"));
-  console.log(`C02 lifecycle diagnostics: ${artifactDir}`);
+  let failure;
   try {
-    await withDisposableC02({ scope, signal: controller.signal, artifactDir, run: async context => {
-      const { stdout } = await exec(process.execPath, ["tests/codex/sanitario-c02-p11.local.mjs", context.name,
-        String(context.port), scope, ...(mode ? [mode] : [])],
-      { cwd: root, signal: controller.signal, maxBuffer: 4 * 1024 * 1024 });
+    await withManagedC02({ scope, signal: controller.signal, artifactDir, run: async context => {
+      const childEnv = { ...process.env, DOCKER_HOST: context.dockerHost }; delete childEnv.DOCKER_CONTEXT;
+      const proof = context.completionProof();
+      const { stdout } = await exec(process.execPath, ["scripts/codex/c02-child-guard.mjs", proof.path, context.runId, proof.token,
+        "tests/codex/sanitario-c02-p11.local.mjs", context.name, String(context.port), scope, ...(mode ? [mode] : [])],
+      { cwd: root, signal: controller.signal, maxBuffer: 4 * 1024 * 1024, env: childEnv, detached: true, windowsHide: true });
       process.stdout.write(stdout);
     } });
-  } finally {
+  } catch (error) { failure = error; }
+  finally {
     clearTimeout(timeout);
     process.removeListener("SIGINT", interrupt);
     process.removeListener("SIGTERM", interrupt);
   }
+  if (failure) throw failure;
 }
