@@ -1,4 +1,5 @@
 import { Suspense, lazy } from "react";
+import PastoDetalhe from "./pages/PastoDetalhe";
 import {
   createBrowserRouter,
   Route,
@@ -33,7 +34,6 @@ const Pastos = lazy(() => import("./pages/Pastos"));
 const PastosImportar = lazy(() => import("./pages/PastosImportar"));
 const PastoNovo = lazy(() => import("./pages/PastoNovo"));
 const PastoEditar = lazy(() => import("./pages/PastoEditar"));
-const PastoDetalhe = lazy(() => import("./pages/PastoDetalhe"));
 const Agenda = lazy(() => import("./pages/Agenda"));
 const Registrar = lazy(() => import("./pages/Registrar"));
 const Eventos = lazy(() => import("./pages/Eventos"));
