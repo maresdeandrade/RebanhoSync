@@ -10,6 +10,10 @@ Erro de rede conserva o rascunho do Perfil enquanto a tela permanece montada; n�
 
 `Em dia` é indicador auxiliar e não substitui ACK de uma operação específica nem comprovação de confirmação remota. Perfil/configuração salva não é Evento executado. [Arquitetura](./ARCHITECTURE.md#fluxos-administrativos-diretos--j04bloco-1-local), [suporte operacional](../manuals/support/FAQ_SYNC.md) e [limites de disponibilização](../context/PROJECT_STATUS.md#estado-atual).
 
+## Navegação de pastos com aplicativo carregado
+
+Com o aplicativo carregado online, o detalhe de pasto é incluído no carregamento inicial, permitindo a navegação da edição para o detalhe durante a indisponibilidade de rede no cenário verificado. A edição persiste pela fila local e é reconciliada após reconexão. Isso não comprova que o aplicativo possa iniciar ou recarregar totalmente offline; cold start e cache dos demais recursos permanecem no escopo da J29.
+
 ## Responsabilidade documental
 
 Este documento descreve os detalhes internos do mecanismo offline/sync. O [Mapa Oficial de Fluxos e Contratos](../architecture/OPERATIONAL_FLOWS.md) é o contrato canônico de como esse mecanismo participa dos fluxos de domínio; fontes de verdade de domínio não são redefinidas aqui.

@@ -211,6 +211,33 @@ describe("cockpitManejoAdapter unit tests", () => {
       { id: "lote-1", pasto_id: "pasto-1" } as any
     ];
 
+    it("nao apresenta zero de UA quando nenhum animal possui pesagem", () => {
+      const animals: Animal[] = [
+        { id: "ani-1", status: "ativo", lote_id: "lote-1", identificacao: "A1", fazenda_id: "faz-1", payload: {} } as any,
+      ];
+      const metrics = calculatePastoMetrics("pasto-1", refDate, 30, animals, lotes, pastos, [], [], [], [], []);
+      expect(metrics.uaTotal).toBeNull();
+      expect(metrics.taxaLotacaoUaHa).toBeNull();
+      expect(metrics.taxaLotacaoStatus.status).toBe("empty");
+    });
+
+    it("mantém taxa parcial quando apenas parte dos animais tem peso", () => {
+      const animals = [
+        { id: "ani-1", status: "ativo", lote_id: "lote-1", fazenda_id: "faz-1", payload: {} },
+        { id: "ani-2", status: "ativo", lote_id: "lote-1", fazenda_id: "faz-1", payload: {} },
+      ] as Animal[];
+      const events = [{ id: "evt-1", dominio: "pesagem", animal_id: "ani-1", occurred_at: "2026-05-28", deleted_at: null }] as Evento[];
+      const pesagens = [{ evento_id: "evt-1", peso_kg: 450 }] as EventoPesagem[];
+      const metrics = calculatePastoMetrics("pasto-1", refDate, 30, animals, lotes, pastos, events, pesagens, [], [], []);
+      expect(metrics.uaTotal).toBe(1);
+      expect(metrics.taxaLotacaoUaHa).toBe(0.1);
+      expect(metrics.taxaLotacaoStatus.status).toBe("partial");
+      expect(metrics.uaParcial).toBe(true);
+      const semArea = calculatePastoMetrics("pasto-1", refDate, 30, animals, lotes, [{ id: "pasto-1", area_ha: null } as Pasto], events, pesagens, [], [], []);
+      expect(semArea.uaParcial).toBe(true);
+      expect(semArea.taxaLotacaoUaHa).toBeNull();
+    });
+
     it("calculates stocking rate UA/ha correctly when area is valid", () => {
       const animals: Animal[] = [
         { id: "ani-1", status: "ativo", lote_id: "lote-1", identificacao: "A1", sexo: "F", fazenda_id: "faz-1", payload: {} } as any

@@ -72,6 +72,7 @@ import { CockpitCard } from "@/features/occupancy/CockpitCard";
 import { TimelineFactual } from "@/components/timeline/TimelineFactual";
 import { useAuth } from "@/hooks/useAuth";
 import { readPastoInActiveFarm } from "@/pages/detailFarmIsolation";
+import { selectPastureTimelineEvents } from "@/lib/occupancy/pastureTimeline";
 import { usePastoWithdrawal } from "@/lib/sanitario/hooks/useWithdrawal";
 import { WithdrawalBadgePanel } from "@/components/sanitario/WithdrawalBadgePanel";
 
@@ -157,10 +158,11 @@ const PastoDetalhe = () => {
   const weightFreshnessDays = farmLifecycleConfig?.weightFreshnessDays;
 
   // Dexie Reactive Queries
-  const pasto = useLiveQuery(
+  const pastoConsultado = useLiveQuery(
     () => readPastoInActiveFarm(id, activeFarmId),
     [id, activeFarmId],
   );
+  const pasto = pastoConsultado?.id === id && pastoConsultado.fazenda_id === activeFarmId ? pastoConsultado : null;
   const carenciaModel = usePastoWithdrawal(
     pasto?.id ?? null,
     activeFarmId ?? null,
@@ -171,7 +173,7 @@ const PastoDetalhe = () => {
         ? db.state_lotes
             .where("pasto_id")
             .equals(pasto.id)
-            .filter((lote) => lote.fazenda_id === activeFarmId)
+            .filter((lote) => lote.fazenda_id === activeFarmId && !lote.deleted_at)
             .toArray()
         : [],
     [pasto?.id, activeFarmId],
@@ -226,7 +228,7 @@ const PastoDetalhe = () => {
         : [],
     [pasto?.id, activeFarmId],
   ) ?? EMPTY_ARRAY;
-  const referenceDate = useMemo(() => new Date().toISOString(), []);
+  const referenceDate = useMemo(() => new Date().toISOString(), [activeFarmId, animals, events, pesagens, eccs, movimentacoes]);
   const {
     allAnimalPeriods,
     qualifiedPastureDurationById,
@@ -256,27 +258,54 @@ const PastoDetalhe = () => {
     );
   }, [pasto, referenceDate, weightFreshnessDays, animals, lotes, pastos, events, pesagens, eccs, movimentacoes, agendaItens, qualifiedPastureDurationById, observedPasturePerformanceById]);
 
+  const avaliacoesPasto = useLiveQuery(async () => {
+    if (!pasto?.id || !activeFarmId) return [];
+
+    const detalhes = await db.event_eventos_pasto_avaliacao
+      .where("pasto_id")
+      .equals(pasto.id)
+      .filter((avaliacao) => avaliacao.fazenda_id === activeFarmId)
+      .toArray();
+    const ativos = detalhes.filter((avaliacao) => !avaliacao.deleted_at);
+    const eventos = await db.event_eventos.bulkGet(
+      ativos.map((avaliacao) => avaliacao.evento_id),
+    );
+    const eventosById = new Map(
+      eventos
+        .filter(
+          (evento) => evento?.fazenda_id === activeFarmId && !evento.deleted_at,
+        )
+        .map((evento) => [evento!.id, evento!]),
+    );
+
+    return ativos
+      .map((avaliacao) => ({
+        avaliacao,
+        evento: eventosById.get(avaliacao.evento_id) ?? null,
+      }))
+      .filter(({ evento }) => evento !== null)
+      .sort((a, b) => {
+        const aDate = a.evento?.occurred_at ?? a.avaliacao.created_at;
+        const bDate = b.evento?.occurred_at ?? b.avaliacao.created_at;
+        return bDate.localeCompare(aDate);
+      });
+  }, [pasto?.id, activeFarmId]);
+
+  const avaliacoesAtuais = useMemo(
+    () => (avaliacoesPasto ?? []).filter(({ avaliacao, evento }) =>
+      avaliacao.pasto_id === pasto?.id && avaliacao.fazenda_id === activeFarmId &&
+      !avaliacao.deleted_at && evento?.fazenda_id === activeFarmId && !evento.deleted_at),
+    [avaliacoesPasto, pasto?.id, activeFarmId],
+  );
+
   // Unified Timeline for Pasto
   const timelineItems = useMemo(() => {
     if (!pasto || !events || !lotes || !animals) return [];
-    const loteIdsInPasto = new Set(lotes.map(l => l.id));
-    const activeAnimals = animals.filter(a => a.lote_id && loteIdsInPasto.has(a.lote_id) && a.status === "ativo");
-    const activeAnimalIds = new Set(activeAnimals.map(a => a.id));
-    const animalMap = new Map(activeAnimals.map(a => [a.id, a.identificacao]));
-
-    const pastoEvents = events.filter(e => {
-      if (e.deleted_at) return false;
-      const isAnimalTarget = e.animal_id && activeAnimalIds.has(e.animal_id);
-      
-      if (e.dominio === "movimentacao") {
-        const m = movimentacoes.find(x => x.evento_id === e.id);
-        const touchesPasto =
-          m &&
-          (m.from_pasto_id === pasto.id || m.to_pasto_id === pasto.id);
-        return touchesPasto || isAnimalTarget;
-      }
-      
-      return isAnimalTarget;
+    const animalMap = new Map(animals.map(a => [a.id, a.identificacao]));
+    const pastoEvents = selectPastureTimelineEvents({
+      events, movementDetails: movimentacoes, fazendaId: pasto.fazenda_id,
+      pastoId: pasto.id, referenceDate,
+      evaluationEventIds: avaliacoesAtuais.map(({ avaliacao }) => avaliacao.evento_id),
     });
 
     return pastoEvents.map(e => {
@@ -284,6 +313,10 @@ const PastoDetalhe = () => {
       const detail = e.observacoes || "";
       
       switch (e.dominio) {
+        case "pastagem": {
+          desc = "Avaliação de pastagem registrada";
+          break;
+        }
         case "pesagem": {
           const p = pesagens.find(x => x.evento_id === e.id);
           desc = p ? `Pesagem registrada: ${p.peso_kg} kg` : "Pesagem registrada";
@@ -331,7 +364,7 @@ const PastoDetalhe = () => {
         detalhe: detail,
       };
     });
-  }, [pasto, events, pesagens, eccs, movimentacoes, lotes, animals]);
+  }, [pasto, events, pesagens, eccs, movimentacoes, lotes, animals, referenceDate, avaliacoesAtuais]);
 
   // Histórico factual canônico de permanência no pasto
   const pastoAnimalPeriods = useMemo(() => {
@@ -361,37 +394,7 @@ const PastoDetalhe = () => {
     return new Map();
   }, []);
 
-  const avaliacoesPasto = useLiveQuery(async () => {
-    if (!pasto?.id || !activeFarmId) return [];
 
-    const detalhes = await db.event_eventos_pasto_avaliacao
-      .where("pasto_id")
-      .equals(pasto.id)
-      .filter((avaliacao) => avaliacao.fazenda_id === activeFarmId)
-      .toArray();
-    const ativos = detalhes.filter((avaliacao) => !avaliacao.deleted_at);
-    const eventos = await db.event_eventos.bulkGet(
-      ativos.map((avaliacao) => avaliacao.evento_id),
-    );
-    const eventosById = new Map(
-      eventos
-        .filter(
-          (evento) => evento?.fazenda_id === activeFarmId,
-        )
-        .map((evento) => [evento!.id, evento!]),
-    );
-
-    return ativos
-      .map((avaliacao) => ({
-        avaliacao,
-        evento: eventosById.get(avaliacao.evento_id) ?? null,
-      }))
-      .sort((a, b) => {
-        const aDate = a.evento?.occurred_at ?? a.avaliacao.created_at;
-        const bDate = b.evento?.occurred_at ?? b.avaliacao.created_at;
-        return bDate.localeCompare(aDate);
-      });
-  }, [pasto?.id, activeFarmId]);
 
   if (!id || !pasto) {
     return (
@@ -420,7 +423,7 @@ const PastoDetalhe = () => {
     pasto.tipo_area ||
     pasto.tipo_pasto ||
     "Nao informado";
-  const ultimaAvaliacao = avaliacoesPasto?.[0] ?? null;
+  const ultimaAvaliacao = avaliacoesAtuais[0] ?? null;
   const suplementoSelecionado =
     SUPLEMENTO_BY_VALUE.get(suplementoTipo) ?? SUPLEMENTO_OPTIONS[0];
   const suplementoUnidade = suplementoSelecionado.unidade as
@@ -729,7 +732,7 @@ const PastoDetalhe = () => {
               extraContent={
                 <div className="mt-2 space-y-1">
                   <p>
-                    <span className="font-semibold text-foreground/75">UAs Totais:</span> {pastoMetrics.uaTotal.toFixed(2)} UA
+                    <span className="font-semibold text-foreground/75">{pastoMetrics.uaParcial ? "UAs observadas (parcial):" : "UAs Totais:"}</span> {pastoMetrics.uaTotal == null ? "Não disponível" : `${pastoMetrics.uaTotal.toFixed(2)} UA`}
                   </p>
                   <p>
                     <span className="font-semibold text-foreground/75">Área do Pasto:</span> {pasto?.area_ha ? `${pasto.area_ha.toFixed(1)} ha` : "Não informada"}

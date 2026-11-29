@@ -290,6 +290,13 @@ describe("PastoDetalhe avaliacao/ronda", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("oculta retorno obsoleto da fazenda anterior", () => {
+    mockPastoDetalheQueries({ pasto: makePasto({ fazenda_id: "farm-anterior" }) });
+    renderPastoDetalhe();
+    expect(screen.getByRole("heading", { name: /pasto nao encontrado/i })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /registrar ronda/i })).not.toBeInTheDocument();
+  });
+
   it("renderiza botao Registrar ronda", () => {
     renderPastoDetalhe();
 

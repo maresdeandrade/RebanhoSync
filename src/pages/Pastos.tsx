@@ -5,7 +5,6 @@ import { Link, useNavigate } from "react-router-dom";
 import { EmptyState } from "@/components/EmptyState";
 import { PageContainer } from "@/components/layout/PageContainer";
 import { PageIntro } from "@/components/ui/page-intro";
-import { Progress } from "@/components/ui/progress";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { Button } from "@/components/ui/button";
 import { db } from "@/lib/offline/db";
@@ -30,16 +29,7 @@ function formatDateLabel(value: string | null | undefined) {
 
 function PastoCard({ pasto }: { pasto: Pasto }) {
   const lotesNoPasto = useLiveQuery(
-    () => db.state_lotes.where("pasto_id").equals(pasto.id).toArray(),
-    [pasto.id],
-  );
-  const ocupacaoAberta = useLiveQuery(
-    () =>
-      db.state_pasto_ocupacoes
-        .where("pasto_id")
-        .equals(pasto.id)
-        .filter((ocupacao) => ocupacao.status === "aberta" && !ocupacao.deleted_at)
-        .first(),
+    () => db.state_lotes.where("pasto_id").equals(pasto.id).filter((lote) => lote.fazenda_id === pasto.fazenda_id && !lote.deleted_at).toArray(),
     [pasto.id],
   );
   const ultimaRonda = useLiveQuery(async () => {
@@ -54,7 +44,7 @@ function PastoCard({ pasto }: { pasto: Pasto }) {
     const eventos = await db.event_eventos
       .bulkGet(detalhes.map((avaliacao) => avaliacao.evento_id));
     const eventosById = new Map(
-      eventos.filter(Boolean).map((evento) => [evento!.id, evento!]),
+      eventos.filter((evento) => evento && evento.fazenda_id === pasto.fazenda_id && !evento.deleted_at).map((evento) => [evento!.id, evento!]),
     );
 
     return detalhes
@@ -62,6 +52,7 @@ function PastoCard({ pasto }: { pasto: Pasto }) {
         avaliacao,
         evento: eventosById.get(avaliacao.evento_id) ?? null,
       }))
+      .filter(({ evento }) => evento !== null)
       .sort((a, b) => {
         const aDate = a.evento?.occurred_at ?? a.avaliacao.created_at;
         const bDate = b.evento?.occurred_at ?? b.avaliacao.created_at;
@@ -72,21 +63,18 @@ function PastoCard({ pasto }: { pasto: Pasto }) {
     const lotes = await db.state_lotes
       .where("pasto_id")
       .equals(pasto.id)
+      .filter((lote) => lote.fazenda_id === pasto.fazenda_id && !lote.deleted_at)
       .toArray();
     if (lotes.length === 0) return 0;
 
     let total = 0;
     for (const lote of lotes) {
-      total += await db.state_animais.where("lote_id").equals(lote.id).count();
+      total += await db.state_animais.where("lote_id").equals(lote.id).filter((animal) => animal.fazenda_id === pasto.fazenda_id && !animal.deleted_at && animal.status === "ativo").count();
     }
     return total;
   }, [pasto.id]);
   const labels = getPastoDisplayLabels(pasto);
-  const capacidade = pasto.capacidade_ua ?? 0;
-  const ocupacaoUa = ocupacaoAberta?.ua_inicio ?? animaisNoPasto ?? 0;
-  const percentual =
-    capacidade > 0 ? Math.min(100, Math.round((ocupacaoUa / capacidade) * 100)) : 0;
-  const loteAtual = lotesNoPasto?.[0]?.nome ?? "Vazio";
+  const loteAtual = lotesNoPasto === undefined ? "Carregando" : lotesNoPasto[0]?.nome ?? "Vazio";
   const ultimaRondaData = formatDateLabel(
     ultimaRonda?.evento?.occurred_at ?? ultimaRonda?.avaliacao?.created_at,
   );
@@ -102,23 +90,17 @@ function PastoCard({ pasto }: { pasto: Pasto }) {
             {pasto.nome}
           </p>
           <p className="truncate text-sm text-muted-foreground">
-            {labels.forrageira} · {pasto.area_ha ?? 0} ha
+            {labels.forrageira} · {pasto.area_ha == null ? "Área não informada" : `${pasto.area_ha} ha`}
           </p>
         </div>
-        <StatusBadge tone={percentual >= 85 ? "warning" : "success"}>
-          {percentual}%
+        <StatusBadge tone="neutral">
+          {animaisNoPasto === undefined ? "Carregando" : `${animaisNoPasto} animais`}
         </StatusBadge>
       </div>
 
-      <div className="space-y-2">
-        <div className="flex items-center justify-between gap-3 text-sm">
-          <span className="text-muted-foreground">Ocupacao UA</span>
-          <span className="font-medium tabular-nums text-foreground">
-            {ocupacaoUa} / {capacidade || "-"}
-          </span>
-        </div>
-        <Progress value={percentual} />
-      </div>
+      <p className="text-sm text-muted-foreground">
+        {pasto.capacidade_ua == null ? "Capacidade não informada" : `Capacidade estimada: ${pasto.capacidade_ua} UA`}
+      </p>
 
       <div className="mt-auto grid grid-cols-2 gap-4 border-t border-border/70 pt-3">
         <div className="min-w-0">
