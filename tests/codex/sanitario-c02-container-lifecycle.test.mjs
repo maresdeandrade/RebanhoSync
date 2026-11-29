@@ -80,6 +80,15 @@ describe("C02 execution-owned container lifecycle (simulated Docker only)", () =
     expect(JSON.parse(readFileSync(path.join(artifactDir, "run.json"))).status).toBe("cleaned");
   });
 
+  it("uses the registry run identifier for the container ownership label", async () => {
+    const fake = engine(), artifactDir = directory();
+    const runId = "12345678-1234-4234-8234-123456789abc";
+    await launch({ scope: "p11", docker: fake.docker, artifactDir, runId, run: async () => {} });
+    expect(JSON.parse(readFileSync(path.join(artifactDir, "run.json"))).runId).toBe(runId);
+    expect(fake.calls.find(c => c[0] === "create")).toContain(`com.rebanhosync.c02.run=${runId}`);
+    expect([...fake.containers.keys()]).toEqual([externalId]);
+  });
+
   it("cleans its own container when the SQL harness fails", async () => {
     const fake = engine();
     await expect(launch({ scope: "p11", docker: fake.docker, artifactDir: directory(), run: async () => { throw new Error("SQL failure"); } })).rejects.toThrow("SQL failure");

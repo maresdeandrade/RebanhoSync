@@ -144,6 +144,42 @@ Não inventar scripts.
 
 Confirmar existência e parâmetros antes da execução.
 
+### Docker local e fixtures descartáveis
+
+- Use Docker somente quando a validação exigir integração real; não crie uma
+  stack por worktree. Reutilize o ambiente compatível quando isso preservar
+  isolamento e concorrência e inicie apenas os serviços necessários.
+- Use o provisionador gerenciado específico existente; uma execução deve
+  identificar e descartar seus próprios recursos em sucesso e falha, verificar
+  o descarte e preservar ambientes persistentes, recursos externos e de outras
+  execuções. A retenção deve ser excepcional e justificada. Não use prune global.
+- Sem provisionador adequado, não execute `docker run/create`, criação de rede
+  ou `supabase start` descartável por comando avulso antes de definir propriedade
+  inequívoca, descarte verificável e recuperação segura de interrupções. Nome,
+  idade e estado encerrado não autorizam adotar ou excluir recursos.
+- Para os harnesses V3 HTTP e SQL com `V3_BOOTSTRAP=1` e a entrada gerenciada
+  C02, a recuperação local é executada antes do provisionamento. Ela atua somente sobre registros próprios
+  da mesma máquina e contexto Docker, protegidos por lock; registros inválidos,
+  ativos, de outra origem ou com falha são preservados e reportados. Operações
+  interrompidas mantêm registro para reconciliações posteriores de recursos
+  tardios. Se houver subprocesso possivelmente ativo ou registro antigo sem
+  controle de dependentes, preserve recursos e registro para análise; não os
+  remova apenas por idade ou PID. Os registros ficam em
+  `%LOCALAPPDATA%/RebanhoSync/docker-v3-runs` no Windows e em
+  `~/.local/share/RebanhoSync/docker-v3-runs` quando `LOCALAPPDATA` não existe;
+  incluem identificador, tipo, contexto, PID e hora do proprietário, contagem
+  de dependentes e incerteza. O subprocesso C02 supervisionado registra também
+  estado e PIDs; após seu encerramento normal comprovado, a recuperação pode
+  descartar os recursos próprios. Sem essa prova, inclusive em término anormal,
+  preserve-os. Os demais dependentes não são identificados individualmente.
+  Para reconciliação manual, confira o UUID e contexto do registro, identifique
+  por label e ID completo os recursos, seus mounts e dependências, e comprove
+  por evidências externas que não há subprocesso nem operação pendente. Só então
+  descarte os recursos autorizados, verifique a ausência e trate o registro; se
+  não for possível comprovar, preserve ambos. Outros provisionadores
+  mantêm seus contratos próprios e não são cobertos automaticamente por esse
+  mecanismo. Verifique o inventário após ciclos equivalentes.
+
 Exemplos previstos:
 
 ```powershell
