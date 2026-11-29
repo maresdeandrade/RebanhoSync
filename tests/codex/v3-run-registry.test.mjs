@@ -1,4 +1,4 @@
-import { test, after } from 'node:test';
+import { test, afterAll } from 'vitest';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -16,7 +16,7 @@ const docker = args => {
   if (args[0] === 'ps' || (args[0] === 'network' && args[1] === 'ls')) return '';
   throw Error('unexpected Docker call');
 };
-after(() => { if (!retainRoot) rmSync(root, { recursive: true, force: true }); });
+afterAll(() => { if (!retainRoot) rmSync(root, { recursive: true, force: true }); });
 
 test('captures a local endpoint and refuses a remote daemon', () => {
   let endpoint = 'unix:///tmp/docker-local.sock';
@@ -133,7 +133,7 @@ test('the C02 guard does not certify a child that exits with an error', async ()
   assert.equal(report.find(x => x.name === `${id}.json`).status, 'dependent_indeterminate_preserved');
 });
 
-test('a guard survives owner death and permits recovery after its child exits normally', { timeout: 45000 }, async () => {
+test('a guard survives owner death and permits recovery after its child exits normally', async () => {
   const id = randomUUID(), directory = path.join(root, 'guard-owner'); mkdirSync(directory);
   const child = spawn(process.execPath, ['tests/codex/c02-guard-owner.fixture.mjs', id, fingerprint, directory],
     { env:{ ...process.env, REBANHOSYNC_V3_REGISTRY_DIR:root }, stdio:['ignore','pipe','pipe'] });
@@ -165,7 +165,7 @@ test('a guard survives owner death and permits recovery after its child exits no
     if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await once(child, 'exit'); }
     if (proof && !recovered) { retainRoot = true; console.error(`PRESERVED_SYNTHETIC_GUARD_DIAGNOSTICS:${directory}`); }
   }
-});
+}, 45000);
 
 test('recovery removes only a temporary directory carrying its ownership marker', async () => {
   const id = randomUUID();
