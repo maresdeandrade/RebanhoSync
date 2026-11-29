@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -53,6 +54,15 @@ export const MemberRoleDialog = ({
 
   const handleChangeRole = async () => {
     if (!member || !newRole) return;
+    if (callerRole !== "owner") {
+      toast({
+        title: "Ação indisponível",
+        description: "Somente o proprietário pode alterar papéis da equipe.",
+        variant: "destructive",
+      });
+      onOpenChange(false);
+      return;
+    }
 
     setIsLoading(true);
     try {
@@ -94,6 +104,7 @@ export const MemberRoleDialog = ({
       <DialogContent className="max-w-xl">
         <DialogHeader>
           <DialogTitle>Ajustar papel do membro</DialogTitle>
+          <DialogDescription>Escolha o papel que define as permissões de acesso deste integrante.</DialogDescription>
         </DialogHeader>
 
         <FormSection

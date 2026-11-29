@@ -19,17 +19,19 @@ interface PendingInvite {
   id: string;
   email: string | null;
   phone: string | null;
-  role: string;
+  role: Role;
   token: string;
   expires_at: string;
   created_at: string;
 }
+type Role = "owner" | "manager" | "cowboy";
 
 interface PendingInvitesProps {
   fazendaId: string;
   onUpdate: () => void;
   revision?: number;
   onCountChange?: (count: number | null) => void;
+  callerRole: Role;
 }
 
 function formatDate(dateString: string) {
@@ -40,7 +42,7 @@ function isExpired(expiresAt: string) {
   return new Date(expiresAt) < new Date();
 }
 
-export const PendingInvites = ({ fazendaId, onUpdate, revision = 0, onCountChange }: PendingInvitesProps) => {
+export const PendingInvites = ({ fazendaId, onUpdate, revision = 0, onCountChange, callerRole }: PendingInvitesProps) => {
   const [invites, setInvites] = useState<PendingInvite[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
@@ -52,29 +54,35 @@ export const PendingInvites = ({ fazendaId, onUpdate, revision = 0, onCountChang
       setIsLoading(true);
       setLoadError(false);
       onCountChange?.(null);
-      const { data, error } = await supabase
+      let query = supabase
         .from("farm_invites")
         .select("id, email, phone, role, token, expires_at, created_at")
         .eq("fazenda_id", fazendaId)
         .eq("status", "pending")
-        .is("deleted_at", null)
-        .order("created_at", { ascending: false });
+        .is("deleted_at", null);
+      if (callerRole === "manager") query = query.eq("role", "cowboy");
+      const { data, error } = await query.order("created_at", { ascending: false });
 
       if (error) throw error;
-      setInvites(data || []);
-      onCountChange?.((data || []).length);
+      const allowedInvites = (data || []).filter((invite) => callerRole === "owner" || (callerRole === "manager" && invite.role === "cowboy"));
+      setInvites(allowedInvites);
+      onCountChange?.(allowedInvites.length);
     } catch {
       setLoadError(true);
     } finally {
       setIsLoading(false);
     }
-  }, [fazendaId, onCountChange]);
+  }, [callerRole, fazendaId, onCountChange]);
 
   useEffect(() => {
     void fetchInvites();
   }, [fetchInvites, revision]);
 
   const handleCancelInvite = async (inviteId: string) => {
+    const invite = invites.find((candidate) => candidate.id === inviteId);
+    const canCancel = invite && (callerRole === "owner" || (callerRole === "manager" && invite.role === "cowboy"));
+    if (!canCancel) return;
+
     try {
       const { error } = await supabase.rpc("cancel_invite", {
         _invite_id: inviteId,
@@ -118,6 +126,8 @@ export const PendingInvites = ({ fazendaId, onUpdate, revision = 0, onCountChang
     }
   };
 
+  const visibleInvites = invites.filter((invite) => callerRole === "owner" || (callerRole === "manager" && invite.role === "cowboy"));
+
   if (isLoading) {
     return (
       <Card className="shadow-none">
@@ -133,7 +143,7 @@ export const PendingInvites = ({ fazendaId, onUpdate, revision = 0, onCountChang
     <Button variant="outline" onClick={() => void fetchInvites()}>Tentar novamente</Button>
   </CardContent></Card>;
 
-  if (invites.length === 0) {
+  if (visibleInvites.length === 0) {
     return null;
   }
 
@@ -143,7 +153,7 @@ export const PendingInvites = ({ fazendaId, onUpdate, revision = 0, onCountChang
         <CardTitle className="text-base">Convites pendentes</CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
-        {invites.map((invite) => {
+        {visibleInvites.map((invite) => {
           const expired = isExpired(invite.expires_at);
           const contact = invite.email || invite.phone || "Contato nao informado";
 

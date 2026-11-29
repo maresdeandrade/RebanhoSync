@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/hooks/useAuth";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -122,6 +122,15 @@ function FarmMembers() {
     userRole === "owner" || userRole === "manager" || userRole === "cowboy"
       ? userRole
       : "cowboy";
+  const previousRole = useRef(role);
+
+  useEffect(() => {
+    if (previousRole.current !== role) {
+      setEditingMember(null);
+      setRemovingMember(null);
+      previousRole.current = role;
+    }
+  }, [role]);
 
   const loadMembers = useCallback(async () => {
     if (!activeFarmId) return;
@@ -246,6 +255,15 @@ function FarmMembers() {
   };
 
   const canManageMembers = role === "owner" || role === "manager";
+  const activeOwnerCount = useMemo(
+    () => members.filter((member) => member.role === "owner" && getStatus(member) === "active").length,
+    [members],
+  );
+  const canRemoveMember = (member: Member) => {
+    if (getStatus(member) !== "active") return false;
+    if (role === "owner") return member.role !== "owner" || activeOwnerCount > 1;
+    return role === "manager" && member.role === "cowboy";
+  };
 
   const counts = useMemo(() => {
     return members.reduce(
@@ -372,14 +390,14 @@ function FarmMembers() {
         />
       ) : (
         <div className="space-y-3">
-          {filteredMembers.map((member) => {
-            const status = getStatus(member);
-            const memberName = member.display_name || "Nome nao informado";
-            const canEditRole =
-              canManageMembers &&
+      {filteredMembers.map((member) => {
+        const status = getStatus(member);
+        const memberName = member.display_name || "Nome nao informado";
+        const canEditRole =
+              role === "owner" &&
               status === "active" &&
-              member.role !== "owner";
-            const canRemoveMember = canManageMembers && status === "pending";
+              (member.role !== "owner" || activeOwnerCount > 1);
+            const canRemove = canRemoveMember(member);
 
             return (
               <Card key={member.user_id} className="shadow-none">
@@ -470,7 +488,7 @@ function FarmMembers() {
                           Abrir WhatsApp
                         </DropdownMenuItem>
                       ) : null}
-                      {canEditRole || canRemoveMember ? (
+                      {canEditRole || canRemove ? (
                         <DropdownMenuSeparator />
                       ) : null}
                       {canEditRole ? (
@@ -481,13 +499,13 @@ function FarmMembers() {
                           Ajustar papel
                         </DropdownMenuItem>
                       ) : null}
-                      {canRemoveMember ? (
+                      {canRemove ? (
                         <DropdownMenuItem
                           className="text-destructive focus:text-destructive"
                           onClick={() => setRemovingMember(member)}
                         >
                           <UserPlus className="mr-2 h-4 w-4 rotate-45" />
-                          Remover convite
+                          Revogar acesso
                         </DropdownMenuItem>
                       ) : null}
                     </DropdownMenuContent>
@@ -501,7 +519,7 @@ function FarmMembers() {
 
       {activeFarmId && canManageMembers ? (
         <PendingInvites fazendaId={activeFarmId} onUpdate={loadMembers}
-          revision={inviteRevision} onCountChange={setPendingInvites} />
+          revision={inviteRevision} onCountChange={setPendingInvites} callerRole={role} />
       ) : null}
 
       {activeFarmId ? (
@@ -514,7 +532,7 @@ function FarmMembers() {
         />
       ) : null}
 
-      {activeFarmId && editingMember ? (
+      {activeFarmId && role === "owner" && editingMember ? (
         <MemberRoleDialog
           member={{
             user_id: editingMember.user_id,
@@ -538,6 +556,7 @@ function FarmMembers() {
           open={!!removingMember}
           onOpenChange={(open) => !open && setRemovingMember(null)}
           fazendaId={activeFarmId}
+          canRemove={members.some((member) => member.user_id === removingMember.user_id && canRemoveMember(member))}
           onSuccess={loadMembers}
         />
       ) : null}
@@ -550,4 +569,3 @@ export default function Membros() {
   // A farm switch never reuses a previous farm's rows or pending requests.
   return <FarmMembers key={activeFarmId ?? "none"} />;
 }
-

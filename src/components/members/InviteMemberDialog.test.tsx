@@ -26,3 +26,23 @@ it("explica que o link gerado precisa ser compartilhado e não envia mensagem", 
   expect(screen.getByRole("status")).toHaveTextContent(/copie e compartilhe/i);
   expect(onSuccess).toHaveBeenCalledOnce();
 });
+
+it("limita manager a vaqueiro e revalida o papel enviado se o contexto mudar enquanto aberto", async () => {
+  const onOpenChange = vi.fn();
+  const onSuccess = vi.fn();
+  const view = render(<InviteMemberDialog open onOpenChange={onOpenChange} fazendaId="farm-a" callerRole="owner" onSuccess={onSuccess} />);
+  fireEvent.click(screen.getByRole("combobox"));
+  fireEvent.click(screen.getByRole("option", { name: "Gerente" }));
+
+  view.rerender(<InviteMemberDialog open onOpenChange={onOpenChange} fazendaId="farm-a" callerRole="manager" onSuccess={onSuccess} />);
+  fireEvent.click(screen.getByRole("combobox"));
+  expect(screen.queryByRole("option", { name: "Gerente" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("option", { name: "Proprietário" })).not.toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "Operador" })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("option", { name: "Operador" }));
+  fireEvent.change(screen.getByLabelText("Email"), { target: { value: "vaqueiro@example.test" } });
+  fireEvent.click(screen.getByRole("button", { name: "Gerar convite" }));
+
+  expect(await screen.findByLabelText("Link do convite")).toBeInTheDocument();
+  expect(rpc).toHaveBeenCalledWith("create_invite", expect.objectContaining({ _fazenda_id: "farm-a", _role: "cowboy" }));
+});
