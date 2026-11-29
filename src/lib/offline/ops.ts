@@ -168,6 +168,7 @@ function assertAllowedOfflinePushSurface(op: OperationInput) {
 
 type CreateGestureOptions = {
   validateContext?: () => void;
+  enforceOperationalMovementEligibility?: boolean;
   enforceAnimalIdentificationUnique?: boolean;
   animalIdentificationKey?: (identification: string) => string;
   animalEditBaseline?: Animal;
@@ -178,6 +179,18 @@ type CreateGestureOptions = {
   clientTxId?: string;
   clientOpIds?: readonly string[];
 };
+
+async function assertOperationalMovementEligibility(fazendaId: string, movement: Awaited<ReturnType<typeof prepareMovementIntents>>) {
+  for (const operation of movement.prepared) {
+    const record = operation.record;
+    const animal = await db.state_animais.get(String(record.subject_id));
+    const destination = await db.state_lotes.get(String(record.to_lote_id));
+    if (record.movement_mode !== "operational" || !animal || animal.fazenda_id !== fazendaId || animal.deleted_at || animal.status !== "ativo" ||
+        !destination || destination.fazenda_id !== fazendaId || destination.deleted_at || destination.status !== "ativo" || animal.lote_id === destination.id) {
+      throw new Error("MOVEMENT_OPERATIONAL_ELIGIBILITY_CHANGED");
+    }
+  }
+}
 
 function hasExistingOperationSet(
   existingOps: Operation[],
@@ -597,11 +610,15 @@ export const createGesture = async (
         ...getAffectedStores(ops),
         ...getInventoryFarmContextStores(ops_input),
         ...(movement ? [db.state_animais] : []),
+        ...(movement && options.enforceOperationalMovementEligibility ? [db.state_lotes] : []),
         ...sanitaryGestureStores(sanitarioAgendaV2.length > 0, Boolean(options.deathConsequences)),
       ],
       async () => {
         transactionStage = "write-gesture";
         await movement?.verify();
+        if (movement && options.enforceOperationalMovementEligibility) {
+          await assertOperationalMovementEligibility(fazenda_id, movement);
+        }
         await assertInventoryFarmContext(fazenda_id, ops_input);
         if (options.enforceAnimalIdentificationUnique) {
           await assertUniqueAnimalIdentifications(
