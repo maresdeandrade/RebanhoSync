@@ -20,6 +20,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { FieldCombobox } from "@/components/ui/field-combobox";
 import { db } from "@/lib/offline/db";
 import { createGesture } from "@/lib/offline/ops";
+import { useAuth } from "@/hooks/useAuth";
+import { readPastoInActiveFarm } from "@/pages/detailFarmIsolation";
 import { TipoPastoEnum, InfraestruturaPasto } from "@/lib/offline/types";
 import { showSuccess, showError } from "@/utils/toast";
 
@@ -74,18 +76,31 @@ function parseOptionalNumber(value: string) {
   };
 }
 
+function emptyInfrastructure(): InfraestruturaPasto {
+  return {
+    cochos: { quantidade: 0, tipo: "", estado: "bom" },
+    bebedouros: { quantidade: 0, tipo: "", estado: "bom" },
+    saleiros: { quantidade: 0, tipo: "", estado: "bom" },
+    cerca: { tipo: "", estado: "bom", comprimento_metros: 0 },
+  };
+}
+
 const PastoEditar = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
 
-  const pasto = useLiveQuery(
-    () => (id ? db.state_pastos.get(id) : undefined),
-    [id],
+  const { activeFarmId } = useAuth();
+  const pastoConsultado = useLiveQuery(
+    () => readPastoInActiveFarm(id, activeFarmId),
+    [id, activeFarmId],
   );
+  const pasto = pastoConsultado?.id === id && pastoConsultado.fazenda_id === activeFarmId ? pastoConsultado : null;
   const lotesNoPasto = useLiveQuery(
-    () => (id ? db.state_lotes.where("pasto_id").equals(id).count() : 0),
-    [id],
+    () => pasto && activeFarmId ? db.state_lotes.where("pasto_id").equals(pasto.id).filter((lote) => lote.fazenda_id === activeFarmId && !lote.deleted_at).count() : 0,
+    [pasto?.id, activeFarmId],
   );
+  const currentKey = pasto && activeFarmId ? `${activeFarmId}:${pasto.id}` : null;
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
   const [nome, setNome] = useState("");
   const [areaHa, setAreaHa] = useState("");
@@ -96,12 +111,8 @@ const PastoEditar = () => {
   const [alturaSaida, setAlturaSaida] = useState("");
   const [observacoes, setObservacoes] = useState("");
   const [isSaving, setIsSaving] = useState(false);
-  const [infra, setInfra] = useState<InfraestruturaPasto>({
-    cochos: { quantidade: 0, tipo: "", estado: "bom" },
-    bebedouros: { quantidade: 0, tipo: "", estado: "bom" },
-    saleiros: { quantidade: 0, tipo: "", estado: "bom" },
-    cerca: { tipo: "", estado: "bom", comprimento_metros: 0 },
-  });
+  const [infraAlterada, setInfraAlterada] = useState(false);
+  const [infra, setInfra] = useState<InfraestruturaPasto>(emptyInfrastructure);
 
   useEffect(() => {
     if (!pasto) return;
@@ -125,8 +136,12 @@ const PastoEditar = () => {
       const { curral: _legacyCurral, ...infraLocalPasto } =
         pasto.infraestrutura;
       setInfra(infraLocalPasto);
+    } else {
+      setInfra(emptyInfrastructure());
     }
-  }, [pasto]);
+    setInfraAlterada(false);
+    setLoadedKey(currentKey);
+  }, [pasto, currentKey]);
 
   const tipoPastoOptions = [
     { value: "nativo", label: "Nativo" },
@@ -148,6 +163,7 @@ const PastoEditar = () => {
     field: string,
     value: string | number | boolean,
   ) => {
+    setInfraAlterada(true);
     setInfra((previous) => ({
       ...previous,
       [category]: {
@@ -167,7 +183,7 @@ const PastoEditar = () => {
   };
 
   const handleSave = async () => {
-    if (!pasto || !id) {
+    if (!pasto || !id || !activeFarmId || loadedKey !== currentKey) {
       showError("Pasto nao encontrado.");
       return;
     }
@@ -223,28 +239,31 @@ const PastoEditar = () => {
 
     setIsSaving(true);
     const now = new Date().toISOString();
-    const { curral: _legacyCurral, ...infraLocalPasto } = infra;
-    const op = {
-      table: "pastos",
-      action: "UPDATE" as const,
-      record: {
-        id,
-        nome: nome.trim(),
-        area_ha: area,
-        capacidade_ua: capacidade,
-        tipo_pasto: tipoPasto, // legado
-        tipo_area: tipoPasto,
-        forrageira_nome: null,
-        forrageira_genero: null,
-        forrageira_cultivar: forrageiraCultivar.trim() || null,
-        altura_entrada_alvo_cm: entrada,
-        altura_saida_alvo_cm: saida,
-        capacidade_ua_alvo: capacidade,
-        infraestrutura: infraLocalPasto,
-        observacoes: observacoes || null,
-        updated_at: now,
-      },
-    };
+    const record: Record<string, unknown> = { id, updated_at: now };
+    if (nome !== (pasto.nome ?? "")) record.nome = nome.trim();
+    if (area !== pasto.area_ha) record.area_ha = area;
+    if (capacidade !== (pasto.capacidade_ua_alvo ?? pasto.capacidade_ua ?? null)) {
+      record.capacidade_ua = capacidade;
+      record.capacidade_ua_alvo = capacidade;
+    }
+    if (tipoPasto !== (pasto.tipo_pasto ?? "nativo")) {
+      record.tipo_pasto = tipoPasto;
+      record.tipo_area = tipoPasto;
+    }
+    const forrageiraAnterior = pasto.forrageira_cultivar ?? pasto.forrageira_nome ?? pasto.forrageira_genero ?? "";
+    if (forrageiraCultivar !== forrageiraAnterior) {
+      record.forrageira_nome = null;
+      record.forrageira_genero = null;
+      record.forrageira_cultivar = forrageiraCultivar.trim() || null;
+    }
+    if (entrada !== (pasto.altura_entrada_alvo_cm ?? null)) record.altura_entrada_alvo_cm = entrada;
+    if (saida !== (pasto.altura_saida_alvo_cm ?? null)) record.altura_saida_alvo_cm = saida;
+    if (observacoes !== (pasto.observacoes ?? "")) record.observacoes = observacoes || null;
+    if (infraAlterada) {
+      const { curral: _legacyCurral, ...infraLocalPasto } = infra;
+      record.infraestrutura = infraLocalPasto;
+    }
+    const op = { table: "pastos", action: "UPDATE" as const, record };
 
     try {
       await createGesture(pasto.fazenda_id, [op]);
@@ -257,7 +276,7 @@ const PastoEditar = () => {
     }
   };
 
-  if (!pasto) {
+  if (!pasto || loadedKey !== currentKey) {
     return (
       <div className="space-y-5 pb-16">
         <PageIntro

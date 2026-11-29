@@ -136,6 +136,8 @@ Exclusão de lote: `NÃO APLICÁVEL` no código atual.
 
 `state_pastos` representa o cadastro e estado atual do pasto. O vínculo atual lote–pasto pertence ao read model, enquanto a mudança física usa fato de movimentação quando prevista pelo fluxo.
 
+A edição de pasto lê o registro na fazenda ativa e envia atualização parcial dos campos alterados; campos opcionais não editados preservam seus valores, inclusive nulos, e campos opcionais editados podem ser limpos. A avaliação de pastagem é Evento factual com detalhe vinculado ao pasto; não modifica por si só a ocupação nem confirma capacidade estimada.
+
 Exclusão de pasto: `NÃO APLICÁVEL` no código atual.
 
 ## 9. Movimentações

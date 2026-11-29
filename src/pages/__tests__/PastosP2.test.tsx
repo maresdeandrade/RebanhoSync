@@ -236,9 +236,29 @@ render(
       momento: "ronda",
       cobertura_solo: "media",
     });
-    expect(
-      mockedCreateGesture.mock.calls[0]?.[1][0]?.record.infraestrutura.curral,
-    ).toBeUndefined();
+    expect(mockedCreateGesture.mock.calls[0]?.[1][0]?.record.infraestrutura.curral).toBeUndefined();
+  });
+
+  it("altera só observações e preserva opcionais nulos e forrageira existente", async () => {
+    mockLiveQueriesForPasto(makePasto({ nome: " Piquete 1 ", tipo_area: null, forrageira_genero: "Panicum", forrageira_nome: " Mombaca ", forrageira_cultivar: null, capacidade_ua: null, capacidade_ua_alvo: null }));
+    render(<MemoryRouter initialEntries={["/pastos/pasto-1/editar"]}><Routes><Route path="/pastos/:id/editar" element={<PastoEditar />} /></Routes></MemoryRouter>);
+    await screen.findByLabelText(/Observacoes/i);
+    fireEvent.change(screen.getByLabelText(/Observacoes/i), { target: { value: "Anotação" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /Salvar alteracoes/i })[0]);
+    await waitFor(() => expect(mockedCreateGesture).toHaveBeenCalled());
+    const record = mockedCreateGesture.mock.calls[0]?.[1][0]?.record;
+    expect(record).toMatchObject({ id: "pasto-1", observacoes: "Anotação" });
+    for (const key of ["nome", "tipo_area", "tipo_pasto", "forrageira_genero", "forrageira_nome", "forrageira_cultivar", "capacidade_ua", "capacidade_ua_alvo", "infraestrutura"]) expect(record).not.toHaveProperty(key);
+  });
+
+  it("permite limpar explicitamente uma observação opcional", async () => {
+    mockLiveQueriesForPasto(makePasto({ observacoes: "Anterior" }));
+    render(<MemoryRouter initialEntries={["/pastos/pasto-1/editar"]}><Routes><Route path="/pastos/:id/editar" element={<PastoEditar />} /></Routes></MemoryRouter>);
+    const field = await screen.findByDisplayValue("Anterior");
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.click(screen.getAllByRole("button", { name: /Salvar alteracoes/i })[0]);
+    await waitFor(() => expect(mockedCreateGesture).toHaveBeenCalled());
+    expect(mockedCreateGesture.mock.calls[0]?.[1][0]?.record).toMatchObject({ observacoes: null });
   });
 
   it("PastoEditar carrega e salva os novos campos", async () => {
@@ -273,18 +293,10 @@ render(
 
     await waitFor(() => expect(mockedCreateGesture).toHaveBeenCalled());
     expect(mockedCreateGesture.mock.calls[0]?.[1][0]?.record).toMatchObject({
-      tipo_area: "cultivado",
-      forrageira_genero: null,
-      forrageira_nome: null,
-      forrageira_cultivar: "Massai",
-      altura_entrada_alvo_cm: 35,
-      altura_saida_alvo_cm: 15,
       capacidade_ua: 24,
       capacidade_ua_alvo: 24,
     });
-    expect(
-      mockedCreateGesture.mock.calls[0]?.[1][0]?.record.infraestrutura.curral,
-    ).toBeUndefined();
+    expect(mockedCreateGesture.mock.calls[0]?.[1][0]?.record).not.toHaveProperty("infraestrutura");
   });
 
 it("bloqueia altura de saida maior ou igual a entrada", async () => {
@@ -359,6 +371,22 @@ render(
       screen.getByText(/Leitura do ultimo evento de ronda registrado/i),
     ).toBeInTheDocument();
     expect(screen.getAllByText(/Nao informado/i).length).toBeGreaterThan(0);
+  });
+
+  it("nao apresenta cabecas como UA nem percentual sem capacidade", () => {
+    const pasto = makePasto({ capacidade_ua: null });
+    vi.mocked(useLiveQuery).mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      if (source.includes("db.state_pastos")) return [pasto];
+      if (source.includes(".count()")) return 6;
+      if (source.includes("db.state_lotes")) return [{ nome: "Matrizes" }];
+      return null;
+    }) as typeof useLiveQuery);
+    render(<MemoryRouter><Pastos /></MemoryRouter>);
+    expect(screen.getByText(/6 animais/)).toBeInTheDocument();
+    expect(screen.getByText(/Capacidade não informada/)).toBeInTheDocument();
+    expect(screen.queryByText("Ocupacao UA")).not.toBeInTheDocument();
+    expect(screen.queryByText("0%")).not.toBeInTheDocument();
   });
 
   it("Pastos aplica fallback cultivar, forrageira, tipo_area, tipo_pasto e Nao informado", () => {
@@ -504,13 +532,7 @@ render(
 
     await waitFor(() => expect(mockedCreateGesture).toHaveBeenCalled());
     const record = mockedCreateGesture.mock.calls[0]?.[1][0]?.record;
-    expect(record.infraestrutura.curral).toBeUndefined();
-    expect(record.infraestrutura).toMatchObject({
-      cochos: expect.any(Object),
-      bebedouros: expect.any(Object),
-      saleiros: expect.any(Object),
-      cerca: expect.any(Object),
-    });
+    expect(record).not.toHaveProperty("infraestrutura");
   });
 
   it("PastoDetalhe ignora curral legado e mostra infraestrutura local do pasto", async () => {

@@ -147,6 +147,10 @@ Tempo de permanência exige: data de entrada, data de saída ou data de referên
 
 Lotação depende de: área do pasto, quantidade de animais, período, categoria/unidade animal (se modelada), eventos de entrada/saída e estado atual no período.
 
+Na gestão atual, cabeças representam a contagem de animais ativos no estado corrente; não equivalem automaticamente a unidades animais (UA). A taxa em UA/ha usa o peso factual disponível dos animais atuais, dividido por 450 kg por UA e pela área informada. Pesos ausentes ou desatualizados tornam a cobertura parcial; havendo animais, sem pesagens factuais a UA e a taxa não são informadas. Capacidade é estimativa cadastral, não ocupação observada, e sua ausência não é zero. Nenhuma dessas leituras substitui avaliações factuais de pastagem ou comprova capacidade produtiva.
+
+Na linha do tempo do pasto, movimentos e avaliações explicitamente vinculados ao pasto permanecem identificados. A associação indireta de evento individual exige intervalo histórico de ocupação conhecido e sem conflito; o lote atual não comprova presença no passado.
+
 ### Permitido
 
 * exibir lotação atual com fonte declarada;
