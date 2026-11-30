@@ -2,19 +2,26 @@
 import "fake-indexeddb/auto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ rows: new Map<string, unknown[]>() }));
+const mocks = vi.hoisted(() => ({ rows: new Map<string, unknown[]>(), onPage: null as ((table: string, start: number) => void) | null }));
 
 vi.mock("@/lib/supabase", () => ({
   supabase: {
+    rpc: vi.fn(async (_name: string, { p_farm }: { p_farm: string }) => ({ data: {
+      fazenda_id: p_farm,
+      lotes: (mocks.rows.get("lotes") ?? []).filter((row) => (row as { fazenda_id?: string }).fazenda_id === p_farm),
+      ocupacoes: (mocks.rows.get("pasto_ocupacoes") ?? []).filter((row) => (row as { fazenda_id?: string; status?: string }).fazenda_id === p_farm && (row as { status?: string }).status === "aberta"),
+    }, error: null })),
     from: vi.fn((table: string) => ({
       select: () => ({
-        eq: async (_column: string, fazendaId: string) => ({
-          data: (mocks.rows.get(table) ?? []).filter(
+        eq: (_column: string, fazendaId: string) => {
+          const data = (mocks.rows.get(table) ?? []).filter(
             (row) =>
               (row as { fazenda_id?: string }).fazenda_id === fazendaId,
-          ),
-          error: null,
-        }),
+          );
+          return Object.assign(Promise.resolve({ data: data.slice(0, 1000), error: null }), {
+            order: () => ({ range: async (start: number, end: number) => { mocks.onPage?.(table, start); const current = (mocks.rows.get(table) ?? []).filter(row => (row as { fazenda_id?: string }).fazenda_id === fazendaId); return { data: current.slice(start, end + 1), error: null }; } }),
+          });
+        },
       }),
     })),
   },
@@ -125,6 +132,7 @@ async function clearStores() {
 describe("B4 — Convergencia de eventos_movimentacao", () => {
   beforeEach(async () => {
     mocks.rows.clear();
+    mocks.onPage = null;
     await clearStores();
   });
 
@@ -133,6 +141,30 @@ describe("B4 — Convergencia de eventos_movimentacao", () => {
   it("contrato canonico: eventos_movimentacao integra STANDARD_EVENT_DETAIL_REMOTE_TABLES e DEFAULT_REMOTE_TABLES", () => {
     expect(STANDARD_EVENT_DETAIL_REMOTE_TABLES).toContain("eventos_movimentacao");
     expect(DEFAULT_REMOTE_TABLES).toContain("eventos_movimentacao");
+  });
+
+  it("recupera mais de mil fatos e detalhes de movimentação sem truncar", async () => {
+    const ids = Array.from({ length: 1001 }, (_, i) => `event-${String(i).padStart(4, "0")}`);
+    mocks.rows.set("eventos", ids.map(id => baseMovementEvent(id, farmA)));
+    mocks.rows.set("eventos_movimentacao", ids.map(id => movementDetail(id, farmA)));
+    await pullDataForFarm(farmA, ["eventos", "eventos_movimentacao"]);
+    expect(await db.event_eventos.count()).toBe(1001);
+    expect(await db.event_eventos_movimentacao.count()).toBe(1001);
+  });
+
+  it("converge no próximo pull após inserção concorrente anterior à página", async () => {
+    const ids = Array.from({ length: 1001 }, (_, i) => `event-${String(i + 1).padStart(4, "0")}`);
+    mocks.rows.set("eventos", ids.map(id => baseMovementEvent(id, farmA)));
+    mocks.onPage = (table, start) => {
+      if (table === "eventos" && start === 1000) {
+        mocks.rows.set("eventos", [baseMovementEvent("event-0000", farmA), ...(mocks.rows.get("eventos") ?? [])]);
+        mocks.onPage = null;
+      }
+    };
+    await pullDataForFarm(farmA, ["eventos"], { mode: "merge" });
+    expect(await db.event_eventos.get("event-0000")).toBeUndefined();
+    await pullDataForFarm(farmA, ["eventos"], { mode: "merge" });
+    expect(await db.event_eventos.count()).toBe(1002);
   });
 
   it("Cenario 1 — bootstrap limpo: recupera evento pai e detalhe factual de movimentacao", async () => {

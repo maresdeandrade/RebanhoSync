@@ -16,6 +16,7 @@ const cleanDockerEnv = env => { const copy = { ...env }; delete copy.DOCKER_HOST
 const rawDocker = (args, options = {}) => execFileSync('docker', args, { encoding:'utf8', stdio:['pipe','pipe','pipe'], timeout:(args[0] === '--host' ? args[2] : args[0]) === 'exec' ? undefined : 30000, maxBuffer:8*1024*1024, ...options, env:cleanDockerEnv(options.env ?? process.env) }).trim();
 const local = localContext(rawDocker);
 let owner;
+const currentRunOwner = () => owner;
 const docker = (args, options = {}) => {
   const mutating = args[0] === 'create' || args[0] === 'start' || (args[0] === 'network' && args[1] === 'create');
   const dependent = mutating || args[0] === 'exec';
@@ -118,6 +119,7 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       assert.equal(signed.status,200); assert(signed.data.access_token);
       users.push({role,id:r.data.user.id,token:signed.data.access_token});
     }
+    const runOwner=currentRunOwner();
     const [owner,manager,cowboy,outsider]=users;
     const farm=randomUUID(),other=randomUUID(),animals=Array.from({length:30},randomUUID),foreign=randomUUID(),agenda=randomUUID();
     sql(`insert into public.fazendas(id,nome) values('${farm}','HTTP V3 fixture'),('${other}','HTTP other');
@@ -139,6 +141,71 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
     const pull=async(table,filter='',user=owner)=>{
       const r=await api(`/rest/v1/${table}?select=*&${filter}`,user.token); assert.equal(r.status,200); assert(Array.isArray(r.data));return r.data;
     };
+    await t.test('UPDATE de lote sem linha não recebe confirmação falsa',async()=>{
+      const lot=randomUUID();
+      sql(`insert into public.lotes(id,fazenda_id,nome) values('${lot}','${farm}','Original')`);
+      const update=(id,nome)=>({table:'lotes',action:'UPDATE',client_op_id:randomUUID(),client_tx_id:randomUUID(),record:{id,nome}});
+      const denied=await send(update(lot,'Cowboy'),cowboy);
+      assert.equal(denied.status,'REJECTED'); assert.equal(denied.reason_code,'LOT_UPDATE_NOT_APPLIED');
+      assert.equal(sql(`select nome from public.lotes where id='${lot}'`),'Original');
+      assert.equal((await send(update(lot,'Owner'))).status,'APPLIED');
+      assert.equal(sql(`select nome from public.lotes where id='${lot}'`),'Owner');
+      assert.equal((await send(update(randomUUID(),'Missing'))).reason_code,'LOT_UPDATE_NOT_APPLIED');
+    });
+    await t.test('Lote-pasto especializado mantém papel, transação e replay HTTP',async()=>{
+      const lot=randomUUID(), pasture=randomUUID(), event=randomUUID(), tx=randomUUID(), opId=randomUUID();
+      sql(`insert into public.lotes(id,fazenda_id,nome) values('${lot}','${farm}','HTTP pasture lot'); insert into public.pastos(id,fazenda_id,nome) values('${pasture}','${farm}','HTTP pasture');`);
+      const command={domain:'movement_lot_pasture_v1',command:'apply_lot_pasture',contract_version:1,fazenda_id:farm,client_tx_id:tx,client_op_id:opId,event_id:event,lote_id:lot,from_pasto_id:null,to_pasto_id:pasture,expected_version:'0',occurred_at:'2026-10-01T12:00:00Z'};
+      assert.equal((await send(command,cowboy)).status,'REJECTED');
+      const first=await send(command,owner); assert.equal(first.status,'APPLIED');
+      const replay=await send(command,owner); assert.equal(replay.status,'APPLIED'); assert.equal(replay.canonical_result.replayed,true);
+      assert.equal(sql(`select count(*) from public.eventos_movimentacao where evento_id='${event}'`),'1');
+      assert.equal(sql(`select pasto_id from public.lotes where id='${lot}'`),pasture);
+      assert.equal(sql(`select count(*) from public.pasto_ocupacoes where lote_id='${lot}' and status='aberta'`),'1');
+    });
+    await t.test('fronteira HTTP bloqueia escrita genérica e mantém snapshot isolado',async()=>{
+      const lot=randomUUID(), pasture=randomUUID(), event=randomUUID();
+      sql(`insert into public.lotes(id,fazenda_id,nome) values('${lot}','${farm}','HTTP cutover lot'); insert into public.pastos(id,fazenda_id,nome) values('${pasture}','${farm}','HTTP cutover pasture');`);
+      const fact={table:'eventos',action:'INSERT',client_op_id:randomUUID(),client_tx_id:randomUUID(),record:{id:event,dominio:'movimentacao',occurred_at:'2026-10-01T12:00:00Z',lote_id:lot}};
+      assert.notEqual((await send(fact,owner)).status,'APPLIED');
+      const update={table:'lotes',action:'UPDATE',client_op_id:randomUUID(),client_tx_id:randomUUID(),record:{id:lot,pasto_id:pasture}};
+      assert.notEqual((await send(update,owner)).status,'APPLIED');
+      const direct=await api('/rest/v1/pasto_ocupacoes',owner.token,'POST',{fazenda_id:farm,lote_id:lot,pasto_id:pasture,entrada_em:'2026-10-01T12:00:00Z'});
+      assert.notEqual(direct.status,201);
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0');
+      assert.equal(sql(`select count(*) from public.pasto_ocupacoes where lote_id='${lot}'`),'0');
+      const snapshot=await api('/rest/v1/rpc/lot_pasture_current_snapshot_v1',owner.token,'POST',{p_farm:farm});
+      assert.equal(snapshot.status,200); assert.equal(snapshot.data.fazenda_id,farm);
+      assert.equal(snapshot.data.lotes.find(row=>row.id===lot).pasto_id,null);
+      const denied=await api('/rest/v1/rpc/lot_pasture_current_snapshot_v1',outsider.token,'POST',{p_farm:farm});
+      assert.equal(denied.status,200); assert.equal(denied.data,null);
+    });
+    await t.test('conflito temporal é factual e não causa retry técnico infinito',async()=>{
+      const lot=randomUUID(), origin=randomUUID(), destination=randomUUID(), event=randomUUID(), tx=randomUUID(), opId=randomUUID();
+      sql(`insert into public.pastos(id,fazenda_id,nome) values('${origin}','${farm}','Origin'),('${destination}','${farm}','Destination'); insert into public.lotes(id,fazenda_id,nome,pasto_id) values('${lot}','${farm}','Temporal lot','${origin}'); insert into public.pasto_ocupacoes(fazenda_id,lote_id,pasto_id,entrada_em) values('${farm}','${lot}','${origin}','2026-10-02T12:00:00Z');`);
+      const command={domain:'movement_lot_pasture_v1',command:'apply_lot_pasture',contract_version:1,fazenda_id:farm,client_tx_id:tx,client_op_id:opId,event_id:event,lote_id:lot,from_pasto_id:origin,to_pasto_id:destination,expected_version:'0',occurred_at:'2026-10-01T12:00:00Z'};
+      const response=await send(command,owner);
+      assert.equal(response.status,'CONFLICT'); assert.equal(response.canonical_result.status,'PROJECTION_CONFLICT'); assert.equal(response.reason_code,'LOT_PASTURE_OCCUPANCY_TIME_CONFLICT');
+      assert.equal(sql(`select pasto_id from public.lotes where id='${lot}'`),origin);
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'1');
+    });
+    if(process.env.J10_LOT_PASTURE_INTEGRATION==='1') await t.test('writer offline reconcilia pela Edge e snapshot reais',()=>{
+      const lot=randomUUID(), pasture=randomUUID();
+      sql(`insert into public.lotes(id,fazenda_id,nome) values('${lot}','${farm}','J10 writer lot'); insert into public.pastos(id,fazenda_id,nome) values('${pasture}','${farm}','J10 writer pasture');`);
+      runOwner.dependency(1); let finished=false;
+      try {
+        for (const testFile of ['src/lib/offline/__tests__/lotPastureReal.integration.test.ts','src/lib/offline/__tests__/lotPastureRealReader.integration.test.ts']) execFileSync(process.execPath,['node_modules/vitest/vitest.mjs','run','--maxWorkers=1',testFile],{
+          encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe'],env:{...process.env,
+            J10_DISPOSABLE:'1',J10_TEST_API:base,J10_TEST_ANON:anon,J10_TEST_TOKEN:owner.token,J10_TEST_USER:owner.id,J10_TEST_FARM:farm,J10_TEST_LOT:lot,J10_TEST_PASTURE:pasture,
+            VITE_SUPABASE_URL:base,VITE_SUPABASE_FUNCTIONS_URL:base+'/functions/v1',VITE_SUPABASE_PUBLISHABLE_KEY:anon,
+          },
+        });
+        finished=true;
+      } catch(error) {
+        finished=Number.isInteger(error.status) && !error.signal;
+        throw new Error(`J10_WRITER_HTTP_FAILED: ${error.stdout?.toString().slice(-3000) ?? ''} ${error.stderr?.toString().slice(-3000) ?? ''}`);
+      } finally { if(finished) runOwner.dependency(-1); }
+    });
     await t.test('óbito: lote factual, cancelamento condicional, dispensa coletiva, ACK perdido e isolamento HTTP',async()=>{
       const a=randomUUID(), ordinary=randomUUID(), death=randomUUID(), tx=randomUUID();
       await applied(op('create_agenda',{agenda:{id:a,dedup_key:a,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:animals.slice(0,2)}));
@@ -265,7 +332,7 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
     });
     if(process.env.A05_B04_BASELINE==='1') await t.test('baseline funcional no mesmo stack novo e descartável',()=>{
       sql(`alter role postgres password '${password}'`,'supabase_admin');
-      owner.dependency(1);
+      runOwner.dependency(1);
       let finished = false;
       try {
         const output=execFileSync(process.execPath,['scripts/codex/validate-supabase-baseline-functional.mjs'],{
@@ -281,7 +348,7 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
         // Only test labels/errors, never environment or credentials.
         const diagnostic=String(error.stdout??'')+'\n'+String(error.stderr??'');
         throw new Error(diagnostic.replaceAll(secret,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]').replaceAll(password,'[redacted]'));
-      } finally { if (finished) owner.dependency(-1); }
+      } finally { if (finished) runOwner.dependency(-1); }
     });
     console.log('Task-owned HTTP stack verified; all published ports loopback; real Auth/Edge/PostgREST; no existing stack used.');
   } catch (error) { failure = error; }

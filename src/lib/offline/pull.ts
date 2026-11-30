@@ -15,6 +15,7 @@ import type { Operation, PullCursor, PullCursorScope } from "./types";
 export const DEFAULT_REMOTE_TABLES = [
   "pastos",
   "lotes",
+  "pasto_ocupacoes",
   "animais",
   "agenda_itens",
   "eventos",
@@ -79,6 +80,7 @@ export interface PullOptions {
   mode?: "replace" | "merge";
   tableModes?: Record<string, "replace" | "merge">;
   observations?: Record<string, { key: string; ids: string[] }>;
+  validateContext?: () => boolean;
   // Required raw snapshot coverage, before pending protection or any writes.
   requiredAnimalIds?: readonly string[];
   // Movement reconciliation releases protection and completes captured operations
@@ -273,7 +275,7 @@ async function getPendingFactualEventIds(
           !reconciled.has(operation.client_op_id),
       )
       .flatMap((operation) => {
-        if (operation.table === "movement_v1") {
+        if (operation.table === "movement_v1" || operation.table === "movement_lot_pasture_v1") {
           return [String(operation.record.event_id)];
         }
         const commercialRecords = [
@@ -310,6 +312,15 @@ async function getPendingFactualEventIds(
 }
 
 function getMovementPendingCandidates(operation: Operation) {
+  if (operation.table === "movement_lot_pasture_v1" && operation.sync_state !== "REJECTED") {
+    const record = operation.record;
+    return [
+      { table: "lotes", record: { id: record.lote_id, fazenda_id: record.fazenda_id } },
+      { table: "eventos", record: { id: record.event_id, fazenda_id: record.fazenda_id } },
+      { table: "eventos_movimentacao", record: { evento_id: record.event_id, fazenda_id: record.fazenda_id } },
+      ...(Array.isArray(operation.before_snapshot?.occupation_ids) ? operation.before_snapshot.occupation_ids : []).map((id: unknown) => ({ table: "pasto_ocupacoes", record: { id, fazenda_id: record.fazenda_id } })),
+    ];
+  }
   if (operation.table !== "movement_v1" || operation.sync_state === "REJECTED")
     return [];
   const record = operation.record;
@@ -563,7 +574,7 @@ async function getPendingLocalRows(
 ) {
   const pendingRows = new Map<string, RemoteRow[]>();
   const replacementStores = storesToUpdate.filter(
-    ({ remote }) => modes.get(remote) === "replace",
+    ({ remote }) => modes.get(remote) === "replace" || remote === "pasto_ocupacoes",
   );
   if (replacementStores.length === 0) return pendingRows;
   const pendingKeys = await getPendingLocalRecordKeys(replacementStores);
@@ -662,7 +673,7 @@ async function writeFarmPullStore(
   const { remote, local } = update;
   const store = db.table(local);
   if (
-    mode === "replace" &&
+    (mode === "replace" || remote === "pasto_ocupacoes") &&
     remote !== "eventos" &&
     remote !== "eventos_animais"
   ) {
@@ -673,6 +684,7 @@ async function writeFarmPullStore(
       .filter(
         (row) =>
           row.fazenda_id === fazendaId &&
+          (remote !== "pasto_ocupacoes" || (row.status === "aberta" && !row.deleted_at)) &&
           !pendingKeys.has(JSON.stringify(getLocalPrimaryKey(local, row))),
       )
       .delete();
@@ -865,6 +877,27 @@ async function writeMergeStore(
   );
 }
 
+async function assertNoPendingPastureOccupancyConflict(
+  farm: string,
+  rows: readonly RemoteRow[],
+  reconciled: ReadonlySet<string> = new Set(),
+) {
+  for (const op of await db.queue_ops.toArray()) {
+    if (!["pasto_ocupacoes", "movement_lot_pasture_v1"].includes(op.table) || op.sync_state === "REJECTED" || reconciled.has(op.client_op_id)) continue;
+    if (op.table === "movement_lot_pasture_v1" && op.record.fazenda_id === farm) {
+      if (rows.some(row => row.fazenda_id === farm && row.lote_id === op.record.lote_id && row.status === "aberta" && !row.deleted_at && !(op.before_snapshot?.occupation_ids ?? []).includes(row.id))) throw new Error("PASTO_OCUPACAO_PENDING_CONFLICT");
+      continue;
+    }
+    const local = typeof op.record.id === "string" ? await db.state_pasto_ocupacoes.get(op.record.id) : undefined;
+    const lotId = op.record.lote_id ?? local?.lote_id;
+    const opFarm = op.record.fazenda_id ?? local?.fazenda_id;
+    if (opFarm !== farm || typeof lotId !== "string") continue;
+    if (rows.some(row => row.fazenda_id === farm && row.lote_id === lotId && row.status === "aberta" && !row.deleted_at && row.id !== op.record.id)) {
+      throw new Error("PASTO_OCUPACAO_PENDING_CONFLICT");
+    }
+  }
+}
+
 async function applyFarmPull(
   fazendaId: string,
   remoteTables: readonly string[],
@@ -873,6 +906,9 @@ async function applyFarmPull(
   modes: ReadonlyMap<string, PullMode>,
   reconciled = new Set<string>() as ReadonlySet<string>,
 ) {
+  if (remoteTables.includes("pasto_ocupacoes")) {
+    await assertNoPendingPastureOccupancyConflict(fazendaId, (results.pasto_ocupacoes ?? []) as RemoteRow[], reconciled);
+  }
   const pendingEventIds = remoteTables.some((table) =>
     PENDING_FACTUAL_REMOTE_TABLES.has(table),
   )
@@ -913,6 +949,9 @@ async function writeMergeResults(
     : [...storeNames, "queue_ops", "queue_gestures", "queue_rejections"];
 
   await db.transaction("rw", transactionStores, async () => {
+    if (storesToUpdate.some(({ remote }) => remote === "pasto_ocupacoes")) {
+      await assertNoPendingPastureOccupancyConflict(fazendaId, results.pasto_ocupacoes ?? []);
+    }
     const protectsFactualRows = storesToUpdate.some(({ remote }) => PENDING_FACTUAL_REMOTE_TABLES.has(remote));
     const pendingEventIds = protectsFactualRows ? await getPendingFactualEventIds() : new Set<string>();
     const pendingRecordIds = await getPendingRecordIds(storesToUpdate.map(({ remote }) => remote), fazendaId);
@@ -1029,9 +1068,9 @@ function validateRequiredAnimalSnapshot(
 type FarmPullQuery = ReturnType<ReturnType<typeof supabase.from>["select"]>;
 
 async function fetchFarmPullRows(query: FarmPullQuery, table: string, reconciliation: boolean) {
-  if (!reconciliation || !["insumo_movimentacoes", "insumo_lotes"].includes(table)) return await query;
+  if (!["eventos", "eventos_movimentacao"].includes(table) && (!reconciliation || !["insumo_movimentacoes", "insumo_lotes"].includes(table))) return await query;
   const rows: unknown[] = [];
-  query = query.order("id");
+  query = query.order(table === "eventos_movimentacao" ? "evento_id" : "id");
   for (let offset = 0; ; offset += 1000) {
     const { data, error } = await query.range(offset, offset + 999);
     if (error) return { data: null, error };
@@ -1045,6 +1084,10 @@ export const pullDataForFarm = async (
   remoteTables: readonly string[] = DEFAULT_REMOTE_TABLES,
   options: PullOptions = {},
 ) => {
+  if (remoteTables.includes("lotes") || remoteTables.includes("pasto_ocupacoes")) {
+    if (options.observations?.lotes || options.observations?.pasto_ocupacoes) throw new Error("LOT_PASTURE_PARTIAL_OBSERVATION_UNSUPPORTED");
+    remoteTables = [...new Set([...remoteTables, "lotes", "pasto_ocupacoes"])];
+  }
   const mode = options.mode ?? "replace";
   const modes = resolvePullModes(remoteTables, options, mode);
   validateRequiredAnimalObservation(modes, options);
@@ -1052,11 +1095,33 @@ export const pullDataForFarm = async (
 
   // 1. Fetch all data first (fail fast)
   const results: Record<string, unknown[]> = {};
+  const hasLotPasture = remoteTables.includes("lotes") && remoteTables.includes("pasto_ocupacoes");
+  const localBefore = hasLotPasture ? await db.transaction("r", [db.state_lotes, db.state_pasto_ocupacoes], async () => ({
+    lotes: await db.state_lotes.where("fazenda_id").equals(fazenda_id).toArray(),
+    ocupacoes: await db.state_pasto_ocupacoes.where("fazenda_id").equals(fazenda_id).toArray(),
+  })) : null;
+  if (hasLotPasture) {
+    const { data, error } = await supabase.rpc("lot_pasture_current_snapshot_v1", { p_farm: fazenda_id });
+    if (error) throw error;
+    const snapshot = asRemoteRow(data);
+    if (!snapshot || snapshot.fazenda_id !== fazenda_id || !Array.isArray(snapshot.lotes) || !Array.isArray(snapshot.ocupacoes) ||
+      [...snapshot.lotes, ...snapshot.ocupacoes].some(row => !asRemoteRow(row) || row.fazenda_id !== fazenda_id || typeof row.id !== "string")) throw new Error("LOT_PASTURE_SNAPSHOT_INCOMPLETE");
+    const lots = new Map((snapshot.lotes as RemoteRow[]).map(row => [row.id, row]));
+    const seen = new Set<unknown>();
+    for (const occupation of snapshot.ocupacoes as RemoteRow[]) {
+      const lot = lots.get(occupation.lote_id);
+      if (!lot || seen.has(occupation.lote_id) || occupation.status !== "aberta" || occupation.deleted_at || lot.pasto_id !== occupation.pasto_id) throw new Error("LOT_PASTURE_SNAPSHOT_CONFLICT");
+      seen.add(occupation.lote_id);
+    }
+    results.lotes = snapshot.lotes;
+    results.pasto_ocupacoes = snapshot.ocupacoes;
+  }
 
   for (const remoteTable of new Set([
     ...remoteTables,
     ...Object.keys(options.observations ?? {}),
   ])) {
+    if (hasLotPasture && (remoteTable === "lotes" || remoteTable === "pasto_ocupacoes")) continue;
     let query = supabase
       .from(remoteTable)
       .select("*")
@@ -1113,6 +1178,12 @@ export const pullDataForFarm = async (
 
   // 3. Write in a single transaction
   await db.transaction("rw", transactionStores, async () => {
+    if (options.validateContext && !options.validateContext()) throw new Error("PULL_CONTEXT_CHANGED");
+    if (localBefore) {
+      const lots = await db.state_lotes.where("fazenda_id").equals(fazenda_id).toArray();
+      const occupations = await db.state_pasto_ocupacoes.where("fazenda_id").equals(fazenda_id).toArray();
+      if (JSON.stringify(lots) !== JSON.stringify(localBefore.lotes) || JSON.stringify(occupations) !== JSON.stringify(localBefore.ocupacoes)) throw new Error("LOT_PASTURE_LOCAL_SNAPSHOT_CHANGED");
+    }
     const reconciled =
       (await options.reconciliation?.select(results)) ?? new Set<string>();
     await applyFarmPull(

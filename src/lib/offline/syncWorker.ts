@@ -12,6 +12,8 @@ import {
   backlogByFarm,
 } from "./syncDiagnostics";
 import { isMovementOperation } from "./movement";
+import { isLotPastureOperation } from "./lotPastureMovement";
+import { recordLotPastureResults, reconcileLotPastureForFarm } from "./lotPastureReconciliation";
 import {
   recordMovementResults,
   reconcileMovementForFarm,
@@ -93,6 +95,8 @@ let intervalId: ReturnType<typeof setInterval> | null = null;
 let isTickRunning = false;
 let startupRecoveryDone = false;
 let initialPullFarmId: string | null = null;
+const lotPastureRefreshScheduledAt = new Map<string, number>();
+const LOT_PASTURE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 let isInitialPullRunning = false;
 let activeRequestController: AbortController | null = null;
 
@@ -503,6 +507,12 @@ export const startSyncWorker = () => {
     try {
       if (!(await runOwnedSyncWork())) return;
 
+      const activeFarm = getActiveFarmId();
+      if (activeFarm && Date.now() - (lotPastureRefreshScheduledAt.get(activeFarm) ?? 0) >= LOT_PASTURE_REFRESH_INTERVAL_MS) {
+        await upsertReconciliationObligations([{ fazendaId: activeFarm, scope: "lot-pasture-current" }]);
+        lotPastureRefreshScheduledAt.set(activeFarm, Date.now());
+      }
+
       const pending = await db.queue_gestures
         .where("status")
         .equals("PENDING")
@@ -604,6 +614,7 @@ export async function runInitialOfflinePullForActiveFarmOnce() {
     await pullInitialData(activeFarmId);
     await pullReproductionDiagnosisState(activeFarmId);
     initialPullFarmId = activeFarmId;
+    lotPastureRefreshScheduledAt.set(activeFarmId, Date.now());
   } catch (e: unknown) {
     const error = e instanceof Error ? e : new Error(String(e));
     console.warn("[sync-worker] Initial offline pull failed:", error.message);
@@ -700,6 +711,14 @@ async function executeReconciliationForScope(
   switch (obligation.scope) {
     case "movement-v1":
       await reconcileMovementForFarm(fazendaId);
+      return;
+    case "lot-pasture-v1":
+      await reconcileLotPastureForFarm(fazendaId);
+      return;
+    case "lot-pasture-current":
+      await pullDataForFarm(fazendaId, ["lotes", "pasto_ocupacoes", "eventos", "eventos_movimentacao"], {
+        mode: "merge", validateContext: () => getActiveFarmId() === fazendaId,
+      });
       return;
     case "factual":
       await pullFactualReconciliation(obligation);
@@ -870,6 +889,12 @@ async function wakeUpDurableSyncWork() {
     if (isGestureReadyForSync(gesture)) {
       await processGesture(gesture);
     }
+  }
+  const farm = getActiveFarmId();
+  if (farm) {
+    await upsertReconciliationObligations([{ fazendaId: farm, scope: "lot-pasture-current" }]);
+    lotPastureRefreshScheduledAt.set(farm, Date.now());
+    await drainReconciliationObligations(farm);
   }
 }
 
@@ -2058,6 +2083,12 @@ export function mapOperationForSync(
     };
   }
   if (op.death_cancel) return mapDeathCancellationForSync(op, fazendaId);
+  if (isLotPastureOperation(op)) {
+    if (op.record.fazenda_id !== fazendaId || op.record.client_op_id !== op.client_op_id || op.record.client_tx_id !== op.client_tx_id) {
+      throw new Error("LOT_PASTURE_QUEUED_IDENTITY_MISMATCH");
+    }
+    return { ...op.record };
+  }
   if (isMovementOperation(op)) return mapMovementForSync(op, fazendaId);
   const sanitary = queuedSanitaryEnvelope(op);
   if (sanitary)
@@ -2436,7 +2467,7 @@ export async function processGesture(gesture: Gesture) {
       const hasBlockedDependency = queuedOps.some(
         (op) => op.sync_state === "BLOCKED_DEPENDENCY",
       );
-      if (queuedOps.some(isMovementOperation)) {
+      if (queuedOps.some(op => isMovementOperation(op) || isLotPastureOperation(op))) {
         await db.queue_gestures.update(gesture.client_tx_id, {
           status: "PENDING",
           completed_at: undefined,
@@ -2649,6 +2680,14 @@ export async function processGesture(gesture: Gesture) {
         result.results = result.results.filter(
           (row) => !movementOps.some((op) => op.client_op_id === row.op_id),
         );
+        if (!ops.length) return;
+      }
+      const lotPastureOps = ops.filter(isLotPastureOperation);
+      if (lotPastureOps.length) {
+        await recordLotPastureResults(gesture, lotPastureOps, result.results);
+        await drainReconciliationObligations(gesture.fazenda_id);
+        ops = ops.filter(op => !isLotPastureOperation(op));
+        result.results = result.results.filter(row => !lotPastureOps.some(op => op.client_op_id === row.op_id));
         if (!ops.length) return;
       }
       const handledSanitarioV2 = await processSanitarioCanonicalResults(

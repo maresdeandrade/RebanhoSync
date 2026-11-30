@@ -694,7 +694,7 @@ export default function LoteDetalhe() {
                     </p>
                   )}
                   <p>
-                    <span className="font-semibold text-foreground/75">UAs Totais:</span> {loteMetrics.uaTotal.toFixed(2)} UA
+                    <span className="font-semibold text-foreground/75">UAs Totais:</span> {loteMetrics.uaTotal === null ? "Indisponível" : `${loteMetrics.uaTotal.toFixed(2)} UA${loteMetrics.lotacaoStatus.status === "partial" ? " (parcial)" : ""}`}
                   </p>
                   <p className="text-[10px] text-muted-foreground">
                     Fonte do peso: {loteMetrics.lotacaoStatus.source}

@@ -3,6 +3,7 @@ import { db } from "./db";
 import { getClientId } from "./clientIdentity";
 export { getClientId } from "./clientIdentity";
 import { prepareMovementIntents } from "./movement";
+import { prepareLotPastureIntent } from "./lotPastureMovement";
 import { draftVersions, packDraftVersions } from "./animalEditDrafts";
 import type {
   Animal,
@@ -209,7 +210,7 @@ function hasExistingOperationSet(
 function materializeGestureMovement(
   ops_input: OperationInput[],
   options: CreateGestureOptions,
-  movement: Awaited<ReturnType<typeof prepareMovementIntents>> | null,
+  movement: Awaited<ReturnType<typeof prepareMovementIntents>> | Awaited<ReturnType<typeof prepareLotPastureIntent>> | null,
   movementTx: string,
 ) {
   if (!movement) return { ops_input, options };
@@ -398,9 +399,25 @@ export const createGesture = async (
   assertMovementWriterBoundary(ops_input);
   assertDeathCancellationBoundary(ops_input);
   assertDeathConsequencesEvent(ops_input, options);
+  if (options.clientTxId && ops_input.length === 1 && ops_input[0].table === "movement_lot_pasture_v1") {
+    const prior = await db.queue_gestures.get(options.clientTxId);
+    if (prior) {
+      const existing = await db.queue_ops.where("client_tx_id").equals(options.clientTxId).toArray();
+      const candidate = ops_input[0].record as Record<string, unknown>;
+      const keys = ["event_id", "lote_id", "from_pasto_id", "to_pasto_id", "occurred_at"];
+      if (prior.fazenda_id !== fazenda_id || existing.length !== 1 || existing[0].table !== "movement_lot_pasture_v1" || existing[0].client_op_id !== options.clientOpIds?.[0] ||
+          Object.keys(candidate).some(key => !keys.includes(key)) || keys.some(key => !Object.prototype.hasOwnProperty.call(candidate, key) || candidate[key] !== existing[0].record[key])) throw new Error("CLIENT_TX_ID_REUSE_CONFLICT");
+      validateContext();
+      return options.clientTxId;
+    }
+  }
   const movementTx = options.clientTxId ?? crypto.randomUUID();
-  const movement = ops_input.some(op => op.table === "movement_v1")
+  const animalMovement = ops_input.some(op => op.table === "movement_v1")
     ? await prepareMovementIntents(fazenda_id, ops_input, movementTx, options.clientOpIds) : null;
+  const lotDrafts = ops_input.filter(op => op.table === "movement_lot_pasture_v1");
+  if (lotDrafts.length && (ops_input.length !== 1 || animalMovement)) throw new Error("LOT_PASTURE_MIXED_GESTURE_UNSUPPORTED");
+  const lotMovement = lotDrafts.length ? await prepareLotPastureIntent(fazenda_id, lotDrafts[0], movementTx, options.clientOpIds?.[0] ?? crypto.randomUUID()) : null;
+  const movement = lotMovement ?? animalMovement;
   ({ ops_input, options } = materializeGestureMovement(ops_input, options, movement, movementTx));
   for (const [operationIndex, op] of ops_input.entries()) {
     try {
@@ -610,14 +627,15 @@ export const createGesture = async (
         ...getAffectedStores(ops),
         ...getInventoryFarmContextStores(ops_input),
         ...(movement ? [db.state_animais] : []),
+        ...(lotMovement ? [db.state_lotes, db.state_pastos, db.state_pasto_ocupacoes] : []),
         ...(movement && options.enforceOperationalMovementEligibility ? [db.state_lotes] : []),
         ...sanitaryGestureStores(sanitarioAgendaV2.length > 0, Boolean(options.deathConsequences)),
       ],
       async () => {
         transactionStage = "write-gesture";
         await movement?.verify();
-        if (movement && options.enforceOperationalMovementEligibility) {
-          await assertOperationalMovementEligibility(fazenda_id, movement);
+        if (animalMovement && options.enforceOperationalMovementEligibility) {
+          await assertOperationalMovementEligibility(fazenda_id, animalMovement);
         }
         await assertInventoryFarmContext(fazenda_id, ops_input);
         if (options.enforceAnimalIdentificationUnique) {

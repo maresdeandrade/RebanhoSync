@@ -139,6 +139,13 @@ describe("cockpitManejoAdapter unit tests", () => {
       expect(metrics.gmdMedio).toBeNull();
     });
 
+    it("não apresenta zero UA para lote com animais sem pesagens", () => {
+      const animals = [{ id: "ani-1", status: "ativo", lote_id: "lote-1", identificacao: "A1", sexo: "F", fazenda_id: "faz-1", payload: {} } as Animal];
+      const metrics = calculateLoteMetrics("lote-1", refDate, 30, animals, [], [], [], [], []);
+      expect(metrics.uaTotal).toBeNull();
+      expect(metrics.lotacaoStatus.status).toBe("empty");
+    });
+
     it("calculates lotation UA correctly with fresh and stale weights", () => {
       const animals: Animal[] = [
         { id: "ani-1", status: "ativo", lote_id: "lote-1", identificacao: "A1", sexo: "F", fazenda_id: "faz-1", payload: {} } as any,
