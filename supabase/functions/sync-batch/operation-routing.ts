@@ -1,4 +1,5 @@
 import { isMovementV1Operation, type MovementV1 } from "./movement-v1.ts";
+import { isLotPastureV1Operation } from "./lot-pasture-v1.ts";
 import { isObitoAgendaOperation, type ObitoAgendaOperation } from "./obito-agenda.ts";
 import { isCommercialPurchaseOperation, type CommercialPurchaseOperation } from "./commercial-purchase.ts";
 import { isCommercialOperationV2, type CommercialOperationV2 } from "./commercial-operation-v2.ts";
@@ -10,13 +11,13 @@ type BatchOperation = Operation | SanitarioSyncV2Operation | CommercialPurchaseO
   CommercialOperationV2 | MovementV1 | ObitoAgendaOperation;
 
 export function isGenericSanitaryInventoryMovement(op: BatchOperation): boolean {
-  return !isMovementV1Operation(op) && !isObitoAgendaOperation(op) &&
+  return !isLotPastureV1Operation(op) && !isMovementV1Operation(op) && !isObitoAgendaOperation(op) &&
     !isCommercialPurchaseOperation(op) && !isCommercialOperationV2(op) &&
     isSanitarioInventoryMovementOperation(op);
 }
 
 export function isLegacyOperation(op: BatchOperation): op is Operation {
-  return !isMovementV1Operation(op) && !isObitoAgendaOperation(op) &&
+  return !isLotPastureV1Operation(op) && !isMovementV1Operation(op) && !isObitoAgendaOperation(op) &&
     !isSanitarioSyncV2Operation(op) && !isCommercialPurchaseOperation(op) &&
     !isCommercialOperationV2(op);
 }

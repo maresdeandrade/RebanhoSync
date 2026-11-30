@@ -13,6 +13,7 @@ import {
   resolveOperationPrimaryKey,
   sameSanitarioInventoryMovement,
   validateStateExpectedRevision,
+  isUnappliedLotUpdate,
   validateSanitarioAgendaClosurePush,
   validateSanitarioInventoryMovementRecord,
   validateSanitarioInventoryMovementSource,
@@ -26,6 +27,14 @@ function op(partial: Partial<Operation>): Operation {
     record: partial.record ?? {},
   };
 }
+
+describe("confirmação de atualização de lote", () => {
+  it("não confirma atualização de lote que não afetou linha", () => {
+    expect(isUnappliedLotUpdate(op({ table: "lotes", action: "UPDATE" }), [])).toBe(true);
+    expect(isUnappliedLotUpdate(op({ table: "lotes", action: "UPDATE" }), [{ id: "lote-1" }])).toBe(false);
+    expect(isUnappliedLotUpdate(op({ table: "animais", action: "UPDATE" }), [])).toBe(false);
+  });
+});
 
 describe("sync-batch rules: narrowing reprodutivo e erro interno", () => {
   it("normaliza payload ausente, não objeto e episode_evento_id inválido", () => {

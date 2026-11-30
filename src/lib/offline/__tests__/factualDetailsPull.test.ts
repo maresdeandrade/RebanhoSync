@@ -8,13 +8,13 @@ vi.mock("@/lib/supabase", () => ({
   supabase: {
     from: vi.fn((table: string) => ({
       select: () => ({
-        eq: async (_column: string, fazendaId: string) => ({
-          data: (mocks.rows.get(table) ?? []).filter(
+        eq: (_column: string, fazendaId: string) => {
+          const data = (mocks.rows.get(table) ?? []).filter(
             (row) =>
               (row as { fazenda_id?: string }).fazenda_id === fazendaId,
-          ),
-          error: null,
-        }),
+          );
+          return Object.assign(Promise.resolve({ data, error: null }), { order: () => ({ range: async (start: number, end: number) => ({ data: data.slice(start, end + 1), error: null }) }) });
+        },
       }),
     })),
   },

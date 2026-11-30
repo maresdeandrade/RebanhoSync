@@ -58,7 +58,7 @@ export interface CockpitLoteMetrics {
   };
   categoriaPredominante: string;
   categoriaStatus: DataStatus;
-  uaTotal: number;
+  uaTotal: number | null;
   lotacaoStatus: DataStatus;
 }
 
@@ -297,6 +297,7 @@ export function calculateLoteMetrics(
   });
 
   const uaResult = calculateUaLotacao(loteAnimalWeights, undefined);
+  const semPesagens = loteAnimalWeights.length > 0 && loteAnimalWeights.every((weight) => weight.isMissing);
 
   return {
     loteId,
@@ -318,11 +319,11 @@ export function calculateLoteMetrics(
     agendaItensAbertos,
     categoriaPredominante,
     categoriaStatus: categoriaSnapshot.status,
-    uaTotal: uaResult.uaTotal,
+    uaTotal: semPesagens ? null : uaResult.uaTotal,
     lotacaoStatus: {
-      status: uaResult.status,
-      reason: uaResult.reason,
-      source: uaResult.source,
+      status: semPesagens ? "empty" : uaResult.status,
+      reason: semPesagens ? "Sem pesagens dos animais atuais" : uaResult.reason,
+      source: semPesagens ? "Sem pesagens factuais" : uaResult.source,
       limitation: mergeLimitations(uaResult.limitation, LOTE_UA_LIMITATION),
     },
   };

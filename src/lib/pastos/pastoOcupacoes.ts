@@ -1,5 +1,8 @@
 import type { PastoOcupacao, OperationInput, Lote } from "@/lib/offline/types";
 
+export const isPastoOcupacaoAberta = (row: PastoOcupacao) =>
+  row.status === "aberta" && !row.deleted_at && !row.saida_em;
+
 export interface BuildOcupacaoOpsInput {
   ocupacaoAbertaAtual: PastoOcupacao | null;
   lote: Lote;

@@ -163,6 +163,47 @@ executor privado, builder, CAS ou `movement_v1`. Nenhuma aplicação remota nest
 Lote→Pasto, occupancy, correção de movimento e paginação global do pull não são certificados
 por essa entrega; N1 reentrada de `createGesture` permanece DEFERRED.
 
+## Lote→Pasto — contrato único J10
+
+O comando `movement_lot_pasture_v1` materializa evento, detalhe, lote e ocupação
+localmente e envia uma única operação com `event_id`, `client_tx_id` e `client_op_id`
+estáveis. O servidor aplica fato e projeção transacionalmente ou conserva o fato
+com conflito de projeção. O recibo remoto é persistido antes da reconciliação;
+ACK não elimina a proteção local. A instalação verifica identidade, fazenda,
+geração, pendências e estado local capturado antes de concluir a obrigação.
+
+O pull corrente lê lotes e ocupações abertas no mesmo snapshot autenticado; o
+histórico permanece em Eventos e detalhes, consultados separadamente. Leituras
+concorrentes que alteram a projeção local abortam a instalação e mantêm o trabalho
+para nova tentativa. Reconexão e atualização periódica da fazenda ativa criam
+obrigação durável de atualização; o histórico paginado converge em nova leitura
+após alterações concorrentes entre páginas.
+
+O cutover exige janela coordenada e autorização própria para cada implantação:
+
+1. Suspender movimentações Lote→Pasto nos clientes; inspecionar os perfis e as
+   filas pertinentes, inclusive os não cobertos pela J10. Distinguir operações
+   antigas não aplicadas, parcialmente confirmadas, concluídas e conflitantes;
+   preservar fatos aceitos, projeções posteriores e rejeições. Pendências sem
+   resolução comprovada impedem a transição; não há conversão ou limpeza automática.
+2. Aplicar a migration forward-only no ambiente autorizado e verificar RPC, RLS e
+   snapshot. Clientes antigos não são compatíveis: seus writers genéricos são
+   bloqueados pela nova fronteira, inclusive quando houver operações pendentes.
+3. Atualizar `sync-batch` e verificar a disponibilidade da RPC antes de publicar
+   o frontend. A ausência da RPC no backend faz o transporte especializado retornar
+   erro técnico repetível; a combinação com Edge antiga não é certificada como
+   compatível. Clientes novos sem versão de lote não criam o gesto especializado.
+4. Atualizar os clientes de forma coordenada, verificar identidade, permissões,
+   filas e reconciliação autoritativa e somente então retomar o fluxo. Preservar
+   operações pendentes e resultados ambíguos até observação segura do servidor.
+
+A inspeção J10 cobriu somente o perfil dedicado da jornada, não outros perfis.
+Não há recuperação automática certificada de fatos parcialmente confirmados pelo
+contrato anterior. O controle de deploy da branch J10 em `vercel.json` impede o
+preview automático dessa branch; ele não desativa implantação da `main`. Um merge
+pode disparar integração de produção do frontend conforme configuração externa,
+independentemente da aplicação da migration e da atualização da Edge.
+
 ## Sync Sanitário v2
 
 ### Identidade e revisão

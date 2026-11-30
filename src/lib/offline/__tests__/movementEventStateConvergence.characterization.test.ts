@@ -431,8 +431,8 @@ describe("F24.4E2 finalization — durable movement result and reconciliation", 
       }),
     ).toThrow("MOVEMENT_CORRECTION_NOT_SUPPORTED");
   });
-  it("lote→pasto retains its independent generic contract", () => {
-    const built = buildEventGesture({
+  it("lote→pasto rejects the former generic contract", () => {
+    expect(() => buildEventGesture({
       dominio: "movimentacao",
       fazendaId: farm,
       loteId: origin,
@@ -443,11 +443,6 @@ describe("F24.4E2 finalization — durable movement result and reconciliation", 
       toPastoId: "pasto-b",
       applyAnimalStateUpdate: false,
       applyLoteStateUpdate: true,
-    });
-    expect(built.ops.map((op) => op.table)).toEqual([
-      "eventos",
-      "eventos_movimentacao",
-      "lotes",
-    ]);
+    })).toThrow("LOT_PASTURE_SPECIALIZED_COMMAND_REQUIRED");
   });
 });

@@ -16,7 +16,7 @@ vi.mock("@/lib/supabase", () => ({
 vi.mock("../db", () => {
   return {
     db: {
-      tables: [{ name: "state_animais" }, { name: "state_lotes" }],
+      tables: [{ name: "state_animais" }, { name: "state_pastos" }],
       queue_ops: { toArray: vi.fn(async () => []) },
       queue_gestures: { toArray: vi.fn(async () => []) },
       table: vi.fn(),
@@ -44,7 +44,7 @@ describe("pullDataForFarm", () => {
         error: { message: "Network Error" },
       }); // second call failure
 
-    const remoteTables = ["animais", "lotes"];
+    const remoteTables = ["animais", "pastos"];
     const fazendaId = "fazenda-1";
 
     await expect(
@@ -55,7 +55,7 @@ describe("pullDataForFarm", () => {
 
     expect(mockFrom).toHaveBeenCalledTimes(2);
     expect(mockFrom).toHaveBeenCalledWith("animais");
-    expect(mockFrom).toHaveBeenCalledWith("lotes");
+    expect(mockFrom).toHaveBeenCalledWith("pastos");
 
     expect(db.transaction).not.toHaveBeenCalled();
   });
@@ -63,10 +63,10 @@ describe("pullDataForFarm", () => {
   it("proceeds to transaction if all fetches succeed", async () => {
     mockEq.mockResolvedValue({ data: [{ id: 1 }], error: null });
 
-    const remoteTables = ["animais", "lotes"];
+    const remoteTables = ["animais", "pastos"];
     const fazendaId = "fazenda-1";
     const storeNameAnimais = "state_animais";
-    const storeNameLotes = "state_lotes";
+    const storeNamePastos = "state_pastos";
 
     (db.transaction as unknown as Mock).mockImplementation(
       async (
@@ -92,12 +92,12 @@ describe("pullDataForFarm", () => {
 
     expect(db.transaction).toHaveBeenCalledWith(
       "rw",
-      [storeNameAnimais, storeNameLotes, "queue_ops", "queue_gestures"],
+      [storeNameAnimais, storeNamePastos, "queue_ops", "queue_gestures"],
       expect.any(Function),
     );
 
     expect(db.table).toHaveBeenCalledWith(storeNameAnimais);
-    expect(db.table).toHaveBeenCalledWith(storeNameLotes);
+    expect(db.table).toHaveBeenCalledWith(storeNamePastos);
     expect(mockStore.clear).not.toHaveBeenCalled();
     expect(mockStore.filter).toHaveBeenCalledTimes(2);
     const predicate = mockStore.filter.mock.calls[0][0] as (
@@ -116,7 +116,7 @@ describe("pullDataForFarm", () => {
     const remoteTables = ["animais", "invalid_table"];
     const fazendaId = "fazenda-1";
 
-    // db.tables mocked above has only state_animais and state_lotes
+    // db.tables mocked above has only state_animais and state_pastos
     // invalid_table maps to itself which is not in mocked db.tables
 
     (db.transaction as unknown as Mock).mockImplementation(

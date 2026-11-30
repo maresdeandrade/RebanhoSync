@@ -21,6 +21,7 @@ import {
   ArrowRightLeft,
 } from "lucide-react";
 import { Link, useNavigate, useParams } from "react-router-dom";
+import { isPastoOcupacaoAberta } from "@/lib/pastos/pastoOcupacoes";
 
 import { EmptyState } from "@/components/EmptyState";
 import {
@@ -384,7 +385,7 @@ const PastoDetalhe = () => {
         ? db.state_pasto_ocupacoes
             .where("[fazenda_id+pasto_id]")
             .equals([activeFarmId, pasto.id])
-            .filter((o) => !o.saida_em)
+            .filter(isPastoOcupacaoAberta)
             .first()
         : undefined,
     [pasto?.id, activeFarmId],

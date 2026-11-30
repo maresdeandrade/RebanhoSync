@@ -1,11 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
-import { AlertCircle } from "lucide-react";
 
 import { db } from "@/lib/offline/db";
 import { createGesture } from "@/lib/offline/ops";
-import { buildEventGesture } from "@/lib/events/buildEventGesture";
-import { buildPastoOcupacaoOps } from "@/lib/pastos/pastoOcupacoes";
+import { useAuth } from "@/hooks/useAuth";
 import {
   Dialog,
   DialogContent,
@@ -45,6 +43,9 @@ export function MudarPastoLote({
   onOpenChange,
   onSuccess,
 }: MudarPastoLoteProps) {
+  const { activeFarmId } = useAuth();
+  const activeFarmRef = useRef(activeFarmId);
+  activeFarmRef.current = activeFarmId;
   const [novoPastoId, setNovoPastoId] = useState<string>("null");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -53,16 +54,17 @@ export function MudarPastoLote({
       db.state_pastos
         .filter(
           (pasto) =>
+            activeFarmId === lote.fazenda_id &&
             pasto.fazenda_id === lote.fazenda_id &&
             (!pasto.deleted_at || pasto.deleted_at === null),
         )
         .toArray(),
-    [lote.fazenda_id],
+    [activeFarmId, lote.fazenda_id],
   );
 
   const pastoAtual = useLiveQuery(
-    () => (lote.pasto_id ? db.state_pastos.get(lote.pasto_id) : null),
-    [lote.pasto_id],
+    () => (activeFarmId === lote.fazenda_id && lote.pasto_id ? db.state_pastos.get(lote.pasto_id) : null),
+    [activeFarmId, lote.fazenda_id, lote.pasto_id],
   );
 
   const animaisLote = useLiveQuery(
@@ -71,10 +73,6 @@ export function MudarPastoLote({
   );
 
   const pastoSelecionado = pastos?.find((pasto) => pasto.id === novoPastoId);
-  const exceedsCapacity =
-    !!pastoSelecionado?.capacidade_ua &&
-    !!animaisLote &&
-    animaisLote > pastoSelecionado.capacidade_ua;
 
   // Resolve o toPastoId efetivo (null = remover do pasto)
   const toPastoIdEfetivo: string | null =
@@ -90,49 +88,13 @@ export function MudarPastoLote({
     try {
       const now = new Date().toISOString();
 
-      // Buscar contagem atual de animais do lote (para snapshot)
-      const animaisCount =
-        (await db.state_animais.where("lote_id").equals(lote.id).count()) ?? 0;
-
-      // Buscar ocupação aberta atual do lote (se houver)
-      const ocupacaoAberta = await db.state_pasto_ocupacoes
-        .where("[fazenda_id+lote_id]")
-        .equals([lote.fazenda_id, lote.id])
-        .filter((o) => o.status === "aberta" && !o.deleted_at)
-        .first();
-
-      const { eventId, ops } = buildEventGesture({
-        dominio: "movimentacao",
-        fazendaId: lote.fazenda_id,
-        loteId: lote.id,
-        // lote→pasto: from_lote_id e to_lote_id são o mesmo lote (o pasto é que muda)
-        fromLoteId: lote.id,
-        toLoteId: lote.id,
-        movementKind: "lote_pasto",
-        fromPastoId: lote.pasto_id ?? null,
-        toPastoId: toPastoIdEfetivo,
-        // Permite destino null (remover do pasto)
-        allowDestinationNull: true,
-        // Não há animal individual — só o lote
-        applyAnimalStateUpdate: false,
-        // Emite UPDATE em lotes.pasto_id (opt-in explícito)
-        applyLoteStateUpdate: true,
-        occurredAt: now,
-        observacoes: "Movimentacao de lote entre pastos",
-        payload: { tipo_movimentacao: "lote_pasto" },
-      });
-
-      const ocupacaoOps = buildPastoOcupacaoOps({
-        ocupacaoAbertaAtual: ocupacaoAberta ?? null,
-        lote,
-        toPastoId: toPastoIdEfetivo,
-        eventId,
-        occurredAt: now,
-        animaisCount,
-      });
-
-      await createGesture(lote.fazenda_id, [...ops, ...ocupacaoOps]);
-      showSuccess(`Pasto do lote ${lote.nome} atualizado.`);
+      await createGesture(lote.fazenda_id, [{ table: "movement_lot_pasture_v1", action: "INSERT", record: {
+        event_id: crypto.randomUUID(), lote_id: lote.id, from_pasto_id: lote.pasto_id ?? null,
+        to_pasto_id: toPastoIdEfetivo, occurred_at: now,
+      } }], { validateContext: () => {
+        if (activeFarmRef.current !== lote.fazenda_id) throw new Error("LOT_PASTURE_FARM_CHANGED");
+      } });
+      showSuccess(`Movimentação do lote ${lote.nome} registrada localmente; aguardando confirmação do servidor.`);
       setNovoPastoId("null");
       onSuccess();
       onOpenChange(false);
@@ -186,27 +148,16 @@ export function MudarPastoLote({
           {pastoSelecionado?.capacidade_ua && animaisLote ? (
             <div className="rounded-2xl border border-border/70 bg-muted/20 p-4">
               <div className="flex items-start gap-3">
-                {exceedsCapacity ? (
-                  <AlertCircle className="mt-0.5 h-4 w-4 text-warning" />
-                ) : null}
                 <div className="space-y-2">
                   <div className="flex flex-wrap gap-2">
-                    <StatusBadge tone={exceedsCapacity ? "warning" : "neutral"}>
+                    <StatusBadge tone="neutral">
                       {animaisLote} animal(is)
                     </StatusBadge>
                     <StatusBadge tone="neutral">
                       Capacidade {pastoSelecionado.capacidade_ua} UA
                     </StatusBadge>
                   </div>
-                  {exceedsCapacity ? (
-                    <StatusBadge tone="warning">
-                      Acima da capacidade
-                    </StatusBadge>
-                  ) : (
-                    <StatusBadge tone="success">
-                      Dentro da capacidade
-                    </StatusBadge>
-                  )}
+                  <p className="text-xs text-muted-foreground">Cabeças não equivalem a unidades animais; a capacidade não foi avaliada.</p>
                 </div>
               </div>
             </div>

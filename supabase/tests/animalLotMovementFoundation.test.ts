@@ -168,7 +168,246 @@ describeDatabase("F24.4E2.1A Animal→Lote real PostgreSQL foundation", () => {
     await admin?.end();
   });
 
-  it("factual subject guard permits lot-pasture endpoints and removal but blocks animal details", async () => {
+  it("bloqueia evento genérico antes do UPDATE de lote não autorizado", async () => {
+    const pasture = crypto.randomUUID();
+    const event = crypto.randomUUID();
+    const lot = crypto.randomUUID();
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Partial pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Partial lot')", [lot, farm]);
+    await expect(member.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id) values($1,$2,'movimentacao',now(),$3)", [event, farm, lot])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+    const update = await member.query("update public.lotes set pasto_id=$1 where id=$2 and fazenda_id=$3 returning id", [pasture, lot, farm]);
+    expect(update.rowCount).toBe(0);
+    expect((await admin.query("select pasto_id from public.lotes where id=$1", [lot])).rows[0].pasto_id).toBeNull();
+    expect((await admin.query("select count(*)::int n from public.eventos_movimentacao where evento_id=$1", [event])).rows[0].n).toBe(0);
+  });
+
+  it("impede writer genérico de alterar pasto de lote sem afetar edição cadastral", async () => {
+    const actor = crypto.randomUUID(), pasture = crypto.randomUUID(), lot = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Destination')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Lot')", [lot, farm]);
+    const owner = await actorClient(actor);
+    try {
+      await expect(owner.query("update public.lotes set pasto_id=$1 where id=$2", [pasture, lot])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+      expect((await owner.query("update public.lotes set nome='Renamed' where id=$1 returning nome", [lot])).rows[0].nome).toBe("Renamed");
+    } finally { await owner.end(); }
+  });
+
+  it("impede inclusão genérica do fato identificado como lote-pasto", async () => {
+    const lot = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Guarded lot')", [lot, farm]);
+    await expect(member.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id,payload) values($1,$2,'movimentacao',now(),$3,$4::jsonb)", [event, farm, lot, JSON.stringify({ tipo_movimentacao: "lote_pasto" })])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+    expect((await admin.query("select count(*)::int n from public.eventos where id=$1", [event])).rows[0].n).toBe(0);
+  });
+
+  it("impede evento genérico de movimentação de lote sem discriminador", async () => {
+    const lot = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Guarded lot')", [lot, farm]);
+    await expect(member.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id) values($1,$2,'movimentacao',now(),$3)", [event, farm, lot])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+  });
+
+  it("impede fato genérico de movimentação sem sujeito antes de gravar detalhe", async () => {
+    await expect(member.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at) values($1,$2,'movimentacao',now())", [crypto.randomUUID(), farm])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+  });
+
+  it("bloqueia detalhe estrutural lote-pasto sem depender do payload", async () => {
+    const lot = crypto.randomUUID(), pasture = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Lot')", [lot, farm]);
+    await admin.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id) values($1,$2,'movimentacao',now(),$3)", [event, farm, lot]);
+    await expect(member.query("insert into public.eventos_movimentacao(evento_id,fazenda_id,from_lote_id,to_lote_id,to_pasto_id) values($1,$2,$3,$3,$4)", [event, farm, lot, pasture])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+  });
+
+  it("bloqueia detalhe lote-pasto mesmo quando o evento omite lote_id", async () => {
+    const lot = crypto.randomUUID(), pasture = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Lot')", [lot, farm]);
+    await admin.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at) values($1,$2,'movimentacao',now())", [event, farm]);
+    await expect(member.query("insert into public.eventos_movimentacao(evento_id,fazenda_id,from_lote_id,to_lote_id,to_pasto_id) values($1,$2,$3,$3,$4)", [event, farm, lot, pasture])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+  });
+
+  it("preserva complemento histórico vinculado sem permitir mudar os vínculos factuais", async () => {
+    const lot = crypto.randomUUID(), origin = crypto.randomUUID(), destination = crypto.randomUUID(), original = crypto.randomUUID(), correction = crypto.randomUUID(), invalid = crypto.randomUUID();
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$3,'Origin'),($2,$3,'Destination')", [origin, destination, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Lot')", [lot, farm]);
+    await admin.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id) values($1,$2,'movimentacao',now(),$3)", [original, farm, lot]);
+    await admin.query("insert into public.eventos_movimentacao(evento_id,fazenda_id,from_lote_id,to_lote_id,from_pasto_id,to_pasto_id) values($1,$2,$3,$3,$4,$5)", [original, farm, lot, origin, destination]);
+    for (const id of [correction, invalid]) await member.query("insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id,corrige_evento_id) values($1,$2,'movimentacao',now(),$3,$4)", [id, farm, lot, original]);
+    await member.query("insert into public.eventos_movimentacao(evento_id,fazenda_id,from_lote_id,to_lote_id,from_pasto_id,to_pasto_id) values($1,$2,$3,$3,$4,$5)", [correction, farm, lot, origin, destination]);
+    await expect(member.query("insert into public.eventos_movimentacao(evento_id,fazenda_id,from_lote_id,to_lote_id,from_pasto_id,to_pasto_id) values($1,$2,$3,$3,$4,$5)", [invalid, farm, lot, destination, origin])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+  });
+
+  it("bloqueia inserção e atualização genéricas de ocupação de lote", async () => {
+    const actor = crypto.randomUUID(), lot = crypto.randomUUID(), pasture = crypto.randomUUID(), occupation = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Lot')", [lot, farm]);
+    const owner = await actorClient(actor);
+    try {
+      await expect(owner.query("insert into public.pasto_ocupacoes(fazenda_id,pasto_id,lote_id,entrada_em) values($1,$2,$3,now())", [farm, pasture, lot])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+      await admin.query("insert into public.pasto_ocupacoes(id,fazenda_id,pasto_id,lote_id,entrada_em) values($1,$2,$3,$4,now())", [occupation, farm, pasture, lot]);
+      await expect(owner.query("update public.pasto_ocupacoes set status='fechada',saida_em=now() where id=$1", [occupation])).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
+    } finally { await owner.end(); }
+  });
+
+  it("movimenta lote e pasto em uma transação com identidade reproduzível", async () => {
+    const actor = crypto.randomUUID(), pasture = crypto.randomUUID(), lot = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Destination')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Atomic lot')", [lot, farm]);
+    const operator = await actorClient(actor);
+    const command = { fazenda_id: farm, lote_id: lot, from_pasto_id: null, to_pasto_id: pasture, expected_version: "0", event_id: crypto.randomUUID(), client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" };
+    try {
+      const call = async (value = command) => (await operator.query("select public.apply_lot_pasture_movement_v1($1::jsonb) as result", [JSON.stringify(value)])).rows[0].result;
+      const denied = (await member.query("select public.apply_lot_pasture_movement_v1($1::jsonb) as result", [JSON.stringify(command)])).rows[0].result;
+      expect(denied.status).toBe("REJECTED");
+      const outsiderClient = await actorClient(outsider);
+      try {
+        const outsiderResult = (await outsiderClient.query("select public.apply_lot_pasture_movement_v1($1::jsonb) as result", [JSON.stringify(command)])).rows[0].result;
+        expect(outsiderResult.status).toBe("REJECTED");
+      } finally { await outsiderClient.end(); }
+      await expect(operator.query("insert into public.lot_pasture_movement_receipts(fazenda_id,event_id,client_op_id,client_tx_id,command,receipt) values($1,$2,$3,$4,'{}','{}')", [farm, crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()])).rejects.toThrow();
+      expect((await call()).status).toBe("STATE_APPLIED");
+      expect((await call()).replayed).toBe(true);
+      expect((await call({ ...command, to_pasto_id: null })).status).toBe("CONFLICT");
+      expect((await admin.query("select pasto_id from public.lotes where id=$1", [lot])).rows[0].pasto_id).toBe(pasture);
+      expect((await admin.query("select count(*)::int n from public.eventos_movimentacao where evento_id=$1", [command.event_id])).rows[0].n).toBe(1);
+      expect((await admin.query("select count(*)::int n from public.pasto_ocupacoes where lote_id=$1 and status='aberta'", [lot])).rows[0].n).toBe(1);
+      const snapshot = (await operator.query("select public.lot_pasture_reconciliation_snapshot_v1($1,$2,$3) as result", [farm, lot, command.event_id])).rows[0].result;
+      expect(snapshot.lote.pasto_id).toBe(pasture);
+      expect(snapshot.ocupacoes).toHaveLength(1);
+      expect(snapshot.evento.id).toBe(command.event_id);
+      expect(snapshot.detalhe.evento_id).toBe(command.event_id);
+      expect(snapshot.recibo.receipt.status).toBe("STATE_APPLIED");
+      const deniedSnapshot = (await member.query("select public.lot_pasture_reconciliation_snapshot_v1($1,$2,$3) as result", [farm, lot, command.event_id])).rows[0].result;
+      expect(deniedSnapshot.lote.pasto_id).toBe(pasture);
+      expect(deniedSnapshot.recibo).toBeNull();
+      const outsideReader = await actorClient(outsider);
+      try {
+        expect((await outsideReader.query("select public.lot_pasture_reconciliation_snapshot_v1($1,$2,$3) as result", [farm, lot, command.event_id])).rows[0].result).toBeNull();
+      } finally { await outsideReader.end(); }
+    } finally { await operator.end(); }
+  });
+
+  it("reverte fato, detalhe e projeção se a gravação do recibo falhar", async () => {
+    const actor = crypto.randomUUID(), pasture = crypto.randomUUID(), lot = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Fault pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Fault lot')", [lot, farm]);
+    await admin.query("create function public.j10_test_receipt_fault() returns trigger language plpgsql as $$ begin raise exception 'injected receipt fault'; end $$");
+    await admin.query("create trigger j10_test_receipt_fault before insert on public.lot_pasture_movement_receipts for each row execute function public.j10_test_receipt_fault()");
+    const operator = await actorClient(actor);
+    try {
+      const command = { fazenda_id: farm, lote_id: lot, from_pasto_id: null, to_pasto_id: pasture, expected_version: "0", event_id: event, client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" };
+      await expect(operator.query("select public.apply_lot_pasture_movement_v1($1::jsonb)", [JSON.stringify(command)])).rejects.toThrow();
+      expect((await admin.query("select pasto_id from public.lotes where id=$1", [lot])).rows[0].pasto_id).toBeNull();
+      expect((await admin.query("select count(*)::int n from public.eventos where id=$1", [event])).rows[0].n).toBe(0);
+      expect((await admin.query("select count(*)::int n from public.pasto_ocupacoes where lote_id=$1", [lot])).rows[0].n).toBe(0);
+    } finally {
+      await operator.end();
+      await admin.query("drop trigger j10_test_receipt_fault on public.lot_pasture_movement_receipts");
+      await admin.query("drop function public.j10_test_receipt_fault()");
+    }
+  });
+
+  it("serializa destinos concorrentes e preserva ambos os fatos declarados", async () => {
+    const actor = crypto.randomUUID(), lot = crypto.randomUUID(), p1 = crypto.randomUUID(), p2 = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$3,'One'),($2,$3,'Two')", [p1, p2, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Concurrent lot')", [lot, farm]);
+    const a = await actorClient(actor), b = await actorClient(actor);
+    const make = (destination: string) => ({ fazenda_id: farm, lote_id: lot, from_pasto_id: null, to_pasto_id: destination, expected_version: "0", event_id: crypto.randomUUID(), client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" });
+    const first = make(p1), second = make(p2);
+    try {
+      const call = async (client: Client, value: object) => (await client.query("select public.apply_lot_pasture_movement_v1($1::jsonb) as result", [JSON.stringify(value)])).rows[0].result;
+      const outcomes = await Promise.all([call(a, first), call(b, second)]);
+      expect(outcomes.map(item => item.status).sort()).toEqual(["PROJECTION_CONFLICT", "STATE_APPLIED"]);
+      expect((await admin.query("select count(*)::int n from public.eventos where id=any($1::uuid[])", [[first.event_id, second.event_id]])).rows[0].n).toBe(2);
+      expect((await admin.query("select count(*)::int n from public.pasto_ocupacoes where lote_id=$1 and status='aberta'", [lot])).rows[0].n).toBe(1);
+    } finally { await a.end(); await b.end(); }
+  });
+
+  it("snapshot não mistura fato não confirmado com a projeção anterior", async () => {
+    const actor = crypto.randomUUID(), lot = crypto.randomUUID(), pasture = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Snapshot pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Snapshot lot')", [lot, farm]);
+    const writer = await actorClient(actor), reader = await actorClient(actor);
+    const command = { fazenda_id: farm, lote_id: lot, from_pasto_id: null, to_pasto_id: pasture, expected_version: "0", event_id: event, client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" };
+    try {
+      await writer.query("begin");
+      await writer.query("select public.apply_lot_pasture_movement_v1($1::jsonb)", [JSON.stringify(command)]);
+      const snapshot = async () => (await reader.query("select public.lot_pasture_reconciliation_snapshot_v1($1,$2,$3) as result", [farm, lot, event])).rows[0].result;
+      const before = await snapshot();
+      expect(before.lote.pasto_id).toBeNull(); expect(before.evento).toBeNull(); expect(before.recibo).toBeNull(); expect(before.ocupacoes).toHaveLength(0);
+      await writer.query("commit");
+      const after = await snapshot();
+      expect(after.lote.pasto_id).toBe(pasture); expect(after.evento.id).toBe(event); expect(after.recibo.receipt.status).toBe("STATE_APPLIED"); expect(after.ocupacoes).toHaveLength(1);
+    } finally { await writer.end(); await reader.end(); }
+  });
+
+  it("captura lote e ocupação atual na mesma leitura mesmo durante movimento concorrente", async () => {
+    const actor = crypto.randomUUID(), pasture = crypto.randomUUID(), lot = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Snapshot pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Snapshot lot')", [lot, farm]);
+    const writer = await actorClient(actor), reader = await actorClient(actor);
+    const input = { fazenda_id: farm, lote_id: lot, from_pasto_id: null, to_pasto_id: pasture, expected_version: "0", event_id: event, client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" };
+    try {
+      await writer.query("begin");
+      await writer.query("select public.apply_lot_pasture_movement_v1($1::jsonb)", [JSON.stringify(input)]);
+      const read = async () => (await reader.query("select public.lot_pasture_current_snapshot_v1($1) as result", [farm])).rows[0].result;
+      const before = await read();
+      expect(before.lotes.find((row: { id: string }) => row.id === lot).pasto_id).toBeNull();
+      expect(before.ocupacoes.filter((row: { lote_id: string }) => row.lote_id === lot)).toHaveLength(0);
+      await writer.query("commit");
+      const after = await read();
+      expect(after.lotes.find((row: { id: string }) => row.id === lot).pasto_id).toBe(pasture);
+      expect(after.ocupacoes.filter((row: { lote_id: string }) => row.lote_id === lot)).toHaveLength(1);
+    } finally { await writer.end(); await reader.end(); }
+  });
+
+  it("não permite tombstone nem alteração de fato confirmado do contrato de lote-pasto", async () => {
+    const actor = crypto.randomUUID(), pasture = crypto.randomUUID(), lot = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Pasture')", [pasture, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome) values($1,$2,'Lot')", [lot, farm]);
+    const owner = await actorClient(actor), service = await actorClient(actor, "service_role");
+    const input = { fazenda_id: farm, lote_id: lot, from_pasto_id: null, to_pasto_id: pasture, expected_version: "0", event_id: event, client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" };
+    try {
+      expect((await owner.query("select public.apply_lot_pasture_movement_v1($1::jsonb) as result", [JSON.stringify(input)])).rows[0].result.status).toBe("STATE_APPLIED");
+      await expect(owner.query("update public.eventos set deleted_at=now() where id=$1", [event])).rejects.toMatchObject({ code: "42501" });
+      await expect(service.query("delete from public.eventos_movimentacao where evento_id=$1", [event])).rejects.toMatchObject({ code: "42501" });
+      await expect(service.query("delete from public.eventos where id=$1", [event])).rejects.toMatchObject({ code: "42501" });
+    } finally { await owner.end(); await service.end(); }
+  });
+
+  it("preserva o fato e classifica conflito quando a data antecede a entrada da ocupação", async () => {
+    const actor = crypto.randomUUID(), origin = crypto.randomUUID(), destination = crypto.randomUUID(), lot = crypto.randomUUID(), event = crypto.randomUUID();
+    await admin.query("insert into auth.users(id,email) values($1,$2)", [actor, `${actor}@movement.invalid`]);
+    await admin.query("insert into public.user_fazendas(user_id,fazenda_id,role) values($1,$2,'owner')", [actor, farm]);
+    await admin.query("insert into public.pastos(id,fazenda_id,nome) values($1,$3,'Origin'),($2,$3,'Destination')", [origin, destination, farm]);
+    await admin.query("insert into public.lotes(id,fazenda_id,nome,pasto_id) values($1,$2,'Lot',$3)", [lot, farm, origin]);
+    await admin.query("insert into public.pasto_ocupacoes(fazenda_id,lote_id,pasto_id,entrada_em) values($1,$2,$3,'2026-10-02T12:00:00Z')", [farm, lot, origin]);
+    const owner = await actorClient(actor);
+    try {
+      const input = { fazenda_id: farm, lote_id: lot, from_pasto_id: origin, to_pasto_id: destination, expected_version: "0", event_id: event, client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), occurred_at: "2026-10-01T12:00:00Z" };
+      const result = (await owner.query("select public.apply_lot_pasture_movement_v1($1::jsonb) as result", [JSON.stringify(input)])).rows[0].result;
+      expect(result.status).toBe("PROJECTION_CONFLICT");
+      expect((await admin.query("select pasto_id from public.lotes where id=$1", [lot])).rows[0].pasto_id).toBe(origin);
+      expect((await admin.query("select count(*)::int n from public.eventos where id=$1", [event])).rows[0].n).toBe(1);
+    } finally { await owner.end(); }
+  });
+
+  it("factual subject guard blocks generic lot-pasture endpoints, removal and animal details", async () => {
     const pastures = [crypto.randomUUID(), crypto.randomUUID()];
     await admin.query(
       "insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Boundary A'),($3,$2,'Boundary B')",
@@ -176,27 +415,14 @@ describeDatabase("F24.4E2.1A Animal→Lote real PostgreSQL foundation", () => {
     );
     for (const destination of [pastures[1], null]) {
       const event = crypto.randomUUID();
-      await member.query(
+      await admin.query(
         "insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id) values($1,$2,'movimentacao',now(),$3)",
         [event, farm, lots[0]],
       );
-      await member.query(
+      await expect(member.query(
         "insert into public.eventos_movimentacao(evento_id,fazenda_id,from_lote_id,to_lote_id,from_pasto_id,to_pasto_id) values($1,$2,$3,$3,$4,$5)",
         [event, farm, lots[0], pastures[0], destination],
-      );
-      expect(
-        (
-          await member.query(
-            "select from_lote_id,to_lote_id,from_pasto_id,to_pasto_id from public.eventos_movimentacao where evento_id=$1",
-            [event],
-          )
-        ).rows[0],
-      ).toEqual({
-        from_lote_id: lots[0],
-        to_lote_id: lots[0],
-        from_pasto_id: pastures[0],
-        to_pasto_id: destination,
-      });
+      )).rejects.toMatchObject({ message: "GENERIC_LOT_PASTURE_WRITER_DISABLED" });
     }
     const id = await animal();
     await expect(
@@ -231,7 +457,7 @@ describeDatabase("F24.4E2.1A Animal→Lote real PostgreSQL foundation", () => {
       await outside.end();
     }
     await expect(
-      member.query(
+      admin.query(
         "insert into public.eventos(id,fazenda_id,dominio,occurred_at,lote_id) values($1,$2,'movimentacao',now(),$3)",
         [crypto.randomUUID(), farm, otherLot],
       ),

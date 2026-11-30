@@ -71,6 +71,10 @@ const resolveSanitarioCasoId = (input: EventInput): string | null => {
 export const buildEventGesture = (input: EventInput): EventGestureBuildResult => {
   assertValidEventInput(input);
 
+  if (input.dominio === "movimentacao" && !input.animalId && !input.corrigeEventoId) {
+    throw new Error("LOT_PASTURE_SPECIALIZED_COMMAND_REQUIRED");
+  }
+
   const eventId = input.eventId ?? crypto.randomUUID();
   const occurredAt = input.occurredAt ?? new Date().toISOString();
   if (input.dominio === "movimentacao" && input.animalId) {
@@ -335,22 +339,6 @@ export const buildEventGesture = (input: EventInput): EventGestureBuildResult =>
       },
     });
 
-    // Lote pasto update (movimentação de lote entre pastos).
-    // Requer opt-in explícito: applyLoteStateUpdate === true && movementKind === "lote_pasto".
-    if (
-      input.applyLoteStateUpdate === true &&
-      input.movementKind === "lote_pasto" &&
-      input.loteId
-    ) {
-      ops.push({
-        table: "lotes",
-        action: "UPDATE",
-        record: {
-          id: input.loteId,
-          pasto_id: input.toPastoId ?? null,
-        },
-      });
-    }
   } else if (input.dominio === "nutricao") {
     const insumoSnapshot = buildProdutoInsumoSnapshot({
       produtoNome: input.alimentoNome,

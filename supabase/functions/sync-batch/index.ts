@@ -1,4 +1,5 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
+import { executeLotPastureV1, isLotPastureV1Operation } from "./lot-pasture-v1.ts";
 import { executeProtocolAdoptionV1, isProtocolAdoptionV1 } from "./protocol-adoption-v1.ts";
 import {
   buildInternalErrorResult,
@@ -6,6 +7,7 @@ import {
   inferAgendaSourceTaskIdForEventInsert,
   isPersistedOperationReplay,
   isGenericAnimalMovementEvent,
+  isUnappliedLotUpdate,
   normalizeDbError,
   resolveOperationPrimaryKey,
   type Operation,
@@ -392,6 +394,10 @@ Deno.serve(async (req: Request) => {
                 actorUserId: user_id, fazendaId: fazenda_id, clientId: client_id, clientTxId: client_tx_id,
               })
             : { op_id: rawOp.client_op_id, status: "RETRYABLE", retryable: true, reason_code: "OBITO_AGENDA_SERVICE_UNAVAILABLE" });
+          continue;
+        }
+        if (isLotPastureV1Operation(rawOp)) {
+          results.push(await executeLotPastureV1(supabase, rawOp, { fazendaId: fazenda_id, clientTxId: client_tx_id }));
           continue;
         }
         if (isMovementV1Operation(rawOp)) {
@@ -1808,6 +1814,13 @@ Deno.serve(async (req: Request) => {
               reason_message: normalized.reason_message,
             });
           }
+        } else if (isUnappliedLotUpdate(op, data)) {
+          results.push({
+            op_id: op.client_op_id,
+            status: "REJECTED",
+            reason_code: "LOT_UPDATE_NOT_APPLIED",
+            reason_message: "Atualização do lote não afetou nenhuma linha.",
+          });
         } else if (
           stateRevisionPolicy.protected &&
           Array.isArray(data) &&

@@ -151,6 +151,14 @@ para `apply_animal_lot_movement_v1`, preserva receipt original e reconcilia resu
 por obrigação durável e pull autenticado de animais/eventos/detail. Pending não é sucesso
 de estado; conflito exige pull e nova intenção explícita. `history_only` não move o animal.
 
+Lote→Pasto usa o comando especializado `movement_lot_pasture_v1` na fila canônica:
+a RPC verifica papel, origem e versão, registra Evento e detalhe e altera lote e
+ocupação na mesma transação. Identidades permanecem estáveis em retry e replay;
+conflito de projeção preserva o fato e não muda o estado. O ACK mantém a operação
+em `RECONCILE` até a instalação autoritativa e a conclusão da obrigação na mesma
+transação local. Escritas genéricas incompatíveis são bloqueadas no banco; edição
+cadastral do lote e complementos factuais vinculados mantêm seus próprios contratos.
+
 Na inclusão coletiva operacional, animais e destino são relidos na confirmação. O chamador solicita também verificação de elegibilidade na mesma transação Dexie que grava gesto e projeção: se a elegibilidade mudar, o gesto inteiro é abortado antes da gravação e a seleção deve ser revista. Essa opção não altera o tratamento de comandos históricos ou de fatos já confirmados; o servidor continua responsável por resolver conflitos de estado remoto.
 
 O writer genérico Animal→Lote é bloqueado no `sync-batch` e em INSERTs diretos no banco;
