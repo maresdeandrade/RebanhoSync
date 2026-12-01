@@ -122,7 +122,7 @@ function PastoCard({ pasto }: { pasto: Pasto }) {
   );
 }
 
-const Pastos = () => {
+const PastosContent = () => {
   const navigate = useNavigate();
   const { activeFarmId } = useAuth();
   const pastos = useLiveQuery(async () => {
@@ -170,10 +170,18 @@ const Pastos = () => {
         description="Estado atual de ocupacao e ultima ronda executada. Movimentacoes historicas ficam rastreadas no detalhe do pasto."
         meta={
           <>
-            <StatusBadge tone="neutral">
-              {pastos?.length ?? 0} pastos
-            </StatusBadge>
-            <StatusBadge tone="neutral">{areaTotal.toFixed(1)} ha</StatusBadge>
+            {activeFarmId && pastos ? (
+              <>
+                <StatusBadge tone="neutral">{pastos.length} pastos</StatusBadge>
+                <StatusBadge tone="neutral">
+                  {pastos.some((pasto) => pasto.area_ha == null)
+                    ? pastos.every((pasto) => pasto.area_ha == null)
+                      ? "Área indisponível"
+                      : `${areaTotal.toFixed(1)} ha · cobertura parcial`
+                    : `${areaTotal.toFixed(1)} ha`}
+                </StatusBadge>
+              </>
+            ) : null}
           </>
         }
         actions={
@@ -192,7 +200,11 @@ const Pastos = () => {
         }
       />
 
-      {!pastos || pastos.length === 0 ? (
+      {!activeFarmId ? (
+        <p className="text-sm text-muted-foreground">Selecione uma fazenda para consultar os pastos.</p>
+      ) : pastos === undefined ? (
+        <p role="status" className="text-sm text-muted-foreground">Carregando pastos...</p>
+      ) : pastos.length === 0 ? (
         <EmptyState
           icon={MapIcon}
           title="Nenhum pasto cadastrado"
@@ -213,4 +225,7 @@ const Pastos = () => {
   );
 };
 
-export default Pastos;
+export default function Pastos() {
+  const { activeFarmId } = useAuth();
+  return <PastosContent key={activeFarmId ?? ""} />;
+}

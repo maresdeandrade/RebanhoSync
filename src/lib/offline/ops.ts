@@ -169,6 +169,7 @@ function assertAllowedOfflinePushSurface(op: OperationInput) {
 
 type CreateGestureOptions = {
   validateContext?: () => void;
+  requiredOwnerUserId?: string;
   enforceOperationalMovementEligibility?: boolean;
   enforceAnimalIdentificationUnique?: boolean;
   animalIdentificationKey?: (identification: string) => string;
@@ -301,50 +302,33 @@ async function assertUniqueAnimalIdentifications(
   ops: Operation[],
   identityKey: (identification: string) => string = normalizeAnimalIdentifier,
 ) {
-  const identifications = ops
-    .filter((op) => op.table === "animais" && op.action === "INSERT")
-    .map((op) => op.record.identificacao)
-    .filter((value): value is string => typeof value === "string");
-  const seenIdentifications = new Set<string>();
-  for (const identification of identifications) {
-    const key = identityKey(identification);
-    if (seenIdentifications.has(key)) {
-      throw new AnimalIdentificationDuplicateError(identification);
-    }
-    seenIdentifications.add(key);
-  }
-  const animals = await db.state_animais
-    .where("fazenda_id")
-    .equals(fazendaId)
-    .toArray();
+  const candidates = ops.filter((op) => op.table === "animais" &&
+    (op.action === "UPDATE" || op.action === "INSERT") &&
+    typeof op.record.identificacao === "string");
+  const seen = new Map<string, string>();
+  const animals = await db.state_animais.where("fazenda_id").equals(fazendaId).toArray();
   const queued = await db.queue_ops.toArray();
-  for (const identification of identifications) {
+  for (const candidate of candidates) {
+    const identification = candidate.record.identificacao as string;
+    const id = String(candidate.record.id);
     const key = identityKey(identification);
-    if (animals.some((animal) => identityKey(animal.identificacao) === key)) {
+    if (!key) throw new Error("ANIMAL_IDENTIFICATION_INVALID");
+    const prior = seen.get(key);
+    if (prior && prior !== id) throw new AnimalIdentificationDuplicateError(identification);
+    seen.set(key, id);
+    if (animals.some((animal) => (candidate.action === "INSERT" || animal.id !== id) && identityKey(animal.identificacao) === key)) {
       throw new AnimalIdentificationDuplicateError(identification);
     }
     for (const op of queued) {
-      if (op.action !== "INSERT") continue;
-      const pendingAnimals =
-        op.table === "animais"
-          ? [op.record]
-          : op.record.operation_type === "venda"
-            ? []
-            : [
-                ...getPendingCommercialOperationRecords(op),
-                ...getPendingCommercialPurchaseRecords(op),
-              ]
-                .filter((entry) => entry.table === "animais")
-                .map((entry) => entry.record);
-      if (
-        !pendingAnimals.some(
-          (record) =>
-            record.fazenda_id === fazendaId &&
-            typeof record.identificacao === "string" &&
-            identityKey(record.identificacao) === key,
-        )
-      )
-        continue;
+      if (op.action !== "INSERT" && op.action !== "UPDATE") continue;
+      const pendingAnimals = op.table === "animais"
+        ? [op.record]
+        : op.action !== "INSERT" || op.record.operation_type === "venda"
+          ? []
+          : [...getPendingCommercialOperationRecords(op), ...getPendingCommercialPurchaseRecords(op)]
+              .filter((entry) => entry.table === "animais").map((entry) => entry.record);
+      if (!pendingAnimals.some((record) => (candidate.action === "INSERT" || record.id !== id) && record.fazenda_id === fazendaId &&
+          typeof record.identificacao === "string" && identityKey(record.identificacao) === key)) continue;
       const gesture = await db.queue_gestures.get(op.client_tx_id);
       if (gesture && !["DONE", "REJECTED"].includes(gesture.status)) {
         throw new AnimalIdentificationDuplicateError(identification);
@@ -574,6 +558,17 @@ export const createGesture = async (
       return { agenda, animal, queueOp };
     },
   );
+  const importLines: NonNullable<Gesture["import_lines"]> = [];
+  for (const op of ops) {
+    const payload = op.record?.payload;
+    if (op.action === "INSERT" && payload && typeof payload.import_id === "string" &&
+        ["animais", "lotes", "pastos"].includes(payload.import_entity) &&
+        Number.isSafeInteger(payload.import_line) && typeof payload.import_identity === "string") {
+      importLines.push({ import_id: payload.import_id, entity: payload.import_entity,
+        line: payload.import_line, identity: typeof op.record.identificacao === "string" ? op.record.identificacao : typeof op.record.nome === "string" ? op.record.nome : payload.import_identity, client_op_id: op.client_op_id });
+    }
+  }
+  if (importLines.length) gesture.import_lines = importLines;
   const commercialOperationQueueOp = buildCommercialOperationQueueOperation(
     ops,
     fazenda_id,
@@ -622,7 +617,8 @@ export const createGesture = async (
       [
         db.queue_gestures,
         db.queue_ops,
-        ...(options.animalDraftSubmission ? [db.local_animal_edit_drafts_v2, db.local_ownership] : []),
+        ...(options.animalDraftSubmission ? [db.local_animal_edit_drafts_v2] : []),
+        ...(options.animalDraftSubmission || options.requiredOwnerUserId ? [db.local_ownership] : []),
         ...deathRejectionStores(ops),
         ...getAffectedStores(ops),
         ...getInventoryFarmContextStores(ops_input),
@@ -633,12 +629,19 @@ export const createGesture = async (
       ],
       async () => {
         transactionStage = "write-gesture";
+        const assertRequiredOwner = async () => {
+          if (!options.requiredOwnerUserId) return;
+          const owner = await db.local_ownership.get("local-session");
+          validateContext();
+          if (owner?.owner_user_id !== options.requiredOwnerUserId) throw new Error("IMPORT_OWNERSHIP_CHANGED");
+        };
+        await assertRequiredOwner();
         await movement?.verify();
         if (animalMovement && options.enforceOperationalMovementEligibility) {
           await assertOperationalMovementEligibility(fazenda_id, animalMovement);
         }
         await assertInventoryFarmContext(fazenda_id, ops_input);
-        if (options.enforceAnimalIdentificationUnique) {
+        if (ops.some((op) => op.table === "animais" && ["INSERT", "UPDATE"].includes(op.action) && typeof op.record.identificacao === "string")) {
           await assertUniqueAnimalIdentifications(
             fazenda_id,
             ops,
@@ -715,6 +718,7 @@ export const createGesture = async (
           );
         }
         validateContext();
+        await assertRequiredOwner();
       },
     )
     .catch((error) => {

@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import "@testing-library/jest-dom";
+import "fake-indexeddb/auto";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -9,9 +10,13 @@ import { useLotes } from "@/hooks/useLotes";
 import { createGesture } from "@/lib/offline/ops";
 import { DEFAULT_FARM_LIFECYCLE_CONFIG } from "@/lib/farms/lifecycleConfig";
 import { showError, showSuccess } from "@/utils/toast";
+import { trackPilotMetric } from "@/lib/telemetry/pilotMetrics";
 import AnimaisImportar from "@/pages/AnimaisImportar";
 
 vi.mock("@/hooks/useAuth");
+vi.mock("@/lib/import/importOwnership", () => ({ beginImportOwnership: async () => ({ userId: "test-owner", assertSync: () => {}, assertCurrent: async () => {}, assertTransactionOwner: async () => {}, close: () => {} }) }));
+vi.mock("@/lib/telemetry/pilotMetrics", () => ({ trackPilotMetric: vi.fn().mockResolvedValue(undefined) }));
+vi.mock("@/components/import/ImportHistory", () => ({ ImportHistory: () => null }));
 vi.mock("@/hooks/useLotes", () => ({ useLotes: vi.fn() }));
 vi.mock("dexie-react-hooks", () => ({ useLiveQuery: vi.fn() }));
 vi.mock("@/lib/offline/ops", () => ({
@@ -33,14 +38,72 @@ describe("AnimaisImportar flow", () => {
   const mockedCreateGesture = vi.mocked(createGesture);
 
   beforeEach(() => {
+    localStorage.setItem("gestao_agro_active_fazenda_id", "farm-1");
     vi.clearAllMocks();
     mockedUseAuth.mockReturnValue({
       activeFarmId: "farm-1",
       farmLifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG,
     } as ReturnType<typeof useAuth>);
     mockedUseLotes.mockReturnValue([] as ReturnType<typeof useLotes>);
-    mockedUseLiveQuery.mockReturnValue([] as ReturnType<typeof useLiveQuery>);
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", animais: [], lotes: [], pastos: [] } as unknown as ReturnType<typeof useLiveQuery>);
     mockedCreateGesture.mockResolvedValue("tx-1");
+    vi.mocked(trackPilotMetric).mockResolvedValue(undefined);
+  });
+
+  it("descarta snapshot da fazenda anterior enquanto carrega a atual", () => {
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", animais: [], lotes: [], pastos: [] } as unknown as ReturnType<typeof useLiveQuery>);
+    const view = render(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    mockedUseAuth.mockReturnValue({ activeFarmId: "farm-2", farmLifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG } as ReturnType<typeof useAuth>);
+    view.rerender(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    expect(screen.getByRole("status")).toHaveTextContent(/Carregando dados da fazenda/i);
+    expect(screen.queryByRole("button", { name: /^Importar \d/ })).not.toBeInTheDocument();
+  });
+
+  it("aguarda listas para validar e não apresenta zero durante carregamento", () => {
+    mockedUseLiveQuery.mockReturnValue(undefined);
+    mockedUseLotes.mockReturnValue(undefined as ReturnType<typeof useLotes>);
+    render(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    fireEvent.change(screen.getByPlaceholderText(/identificacao;sexo/i), {
+      target: { value: "identificacao;sexo\nA-001;F" },
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(/Carregando dados da fazenda/i);
+    expect(screen.queryByRole("button", { name: /Importar 1 animal/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/0 lote\(s\) disponivel/)).not.toBeInTheDocument();
+  });
+
+  it("exibe a identificação de apresentação e mantém a chave interna normalizada", () => {
+    render(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    fireEvent.change(screen.getByPlaceholderText(/identificacao;sexo/i), { target: { value: "identificacao;sexo\nÁ B;F" } });
+    expect(screen.getByText("Á B")).toBeInTheDocument();
+  });
+
+  it("identifica pelo valor original a linha rejeitada", () => {
+    render(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    fireEvent.change(screen.getByPlaceholderText(/identificacao;sexo/i), { target: { value: "identificacao;sexo;lote\nÁ B;F;Inexistente" } });
+    expect(screen.getByText("Á B")).toBeInTheDocument();
+    expect(screen.getByText(/não encontrado na fazenda ativa/i)).toBeInTheDocument();
+  });
+
+  it("exibe os erros de todas as linhas, inclusive após a oitava", () => {
+    render(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    fireEvent.change(screen.getByPlaceholderText(/identificacao;sexo/i), {
+      target: { value: ["identificacao;sexo", ...Array.from({ length: 10 }, (_, i) => `A-${i};X`)].join("\n") },
+    });
+    expect(screen.getByText(/Linha 11 · sexo/)).toBeInTheDocument();
+  });
+
+  it("não navega nem anuncia sucesso após troca de fazenda durante telemetria", async () => {
+    let finish!: () => void;
+    vi.mocked(trackPilotMetric).mockImplementation(() => new Promise<void>((resolve) => { finish = resolve; }));
+    render(<MemoryRouter><AnimaisImportar /></MemoryRouter>);
+    fireEvent.change(screen.getByPlaceholderText(/identificacao;sexo/i), { target: { value: "identificacao;sexo\nA-001;F" } });
+    fireEvent.click(screen.getByRole("button", { name: /Importar 1 animal/i }));
+    await waitFor(() => expect(trackPilotMetric).toHaveBeenCalled());
+    localStorage.setItem("gestao_agro_active_fazenda_id", "farm-2");
+    finish();
+    await waitFor(() => expect(screen.getByRole("button", { name: /Importar 1 animal/i })).toBeEnabled());
+    expect(mockNavigate).not.toHaveBeenCalled();
+    expect(showSuccess).not.toHaveBeenCalled();
   });
 
   it("usa o preview V2 e o writer canônico antes de enfileirar o animal", async () => {
@@ -85,8 +148,10 @@ describe("AnimaisImportar flow", () => {
         },
       },
     ]);
-    expect(showSuccess).toHaveBeenCalled();
-    expect(mockNavigate).toHaveBeenCalledWith("/animais");
+    await waitFor(() => {
+      expect(showSuccess).toHaveBeenCalled();
+      expect(mockNavigate).toHaveBeenCalledWith("/animais");
+    });
   });
 
   it("cancelar um preview válido não cria registros nem operações", async () => {

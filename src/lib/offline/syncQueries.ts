@@ -3,6 +3,8 @@ import Dexie from "dexie";
 import { db } from "./db";
 import {
   getGestureSyncStage,
+  rejectionWasApplied,
+  rejectionReviewedByOperator,
   type FarmSyncSummary,
 } from "./syncPresentation";
 import type { Gesture, GestureStatus } from "./types";
@@ -26,6 +28,7 @@ export const EMPTY_FARM_SYNC_SUMMARY: FarmSyncSummary = {
   syncingCount: 0,
   pendingCount: 0,
   rejectionCount: 0,
+  historicalRejectionCount: 0,
   errorCount: 0,
   reconcileCount: 0,
   syncedAlteredCount: 0,
@@ -100,7 +103,7 @@ export async function loadFarmSyncSummary(
     syncingCount,
     errorCount,
     syncedAlteredCount,
-    rejectionCount,
+    rejections,
     reconcileCount,
     ...latestCompletedCandidates
   ] = await Promise.all([
@@ -112,12 +115,23 @@ export async function loadFarmSyncSummary(
       "DONE",
       (gesture) => gesture.sync_result === "APPLIED_ALTERED",
     ),
-    db.queue_rejections.where("fazenda_id").equals(fazendaId).count(),
+    db.queue_rejections.where("fazenda_id").equals(fazendaId).toArray(),
     db.sync_reconcile_obligations.where("fazenda_id").equals(fazendaId).count(),
     ...COMPLETED_GESTURE_STATUSES.map((status) =>
       getLatestCompletedGestureByStatus(fazendaId, status),
     ),
   ]);
+
+  const gesturesForRejections = await db.queue_gestures.bulkGet(
+    rejections.map((rejection) => rejection.client_tx_id),
+  );
+  const originalOperations = await db.queue_ops.bulkGet(rejections.map((rejection) => rejection.client_op_id));
+  const rejectionCount = rejections.filter((rejection, index) => {
+    const op = originalOperations[index];
+    const active = Boolean(op && op.sync_state !== "REJECTED");
+    const applied = !op && rejectionWasApplied(rejection, gesturesForRejections[index]);
+    return active || (!applied && !rejectionReviewedByOperator(rejection));
+  }).length;
 
   const latestCompletedGesture =
     latestCompletedCandidates
@@ -132,6 +146,7 @@ export async function loadFarmSyncSummary(
     syncingCount,
     pendingCount: savedLocalCount + syncingCount,
     rejectionCount,
+    historicalRejectionCount: rejections.length,
     errorCount,
     reconcileCount,
     syncedAlteredCount,

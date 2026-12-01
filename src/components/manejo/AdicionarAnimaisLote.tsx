@@ -71,7 +71,13 @@ async function prepareSelectedLotMovements(selectedAnimais: Set<string>, lote: A
   return { ops, processedAnimalIds };
 }
 
-export function AdicionarAnimaisLote({
+export function AdicionarAnimaisLote(props: AdicionarAnimaisLoteProps) {
+  const { activeFarmId } = useAuth();
+  if (!activeFarmId || activeFarmId !== props.lote.fazenda_id) return null;
+  return <AdicionarAnimaisLoteContent key={JSON.stringify([activeFarmId, props.lote.fazenda_id, props.lote.id])} {...props} />;
+}
+
+function AdicionarAnimaisLoteContent({
   lote,
   open,
   onOpenChange,
@@ -174,14 +180,15 @@ export function AdicionarAnimaisLote({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-3xl">
-        <DialogHeader>
+      <DialogContent className="flex max-w-3xl flex-col gap-0 overflow-hidden">
+        <DialogHeader className="shrink-0 pb-4 pr-10">
           <DialogTitle>Adicionar animais ao lote</DialogTitle>
           <DialogDescription>
             Selecione os animais que serão movimentados para este lote.
           </DialogDescription>
         </DialogHeader>
 
+        <div className="min-h-0 flex-1 overflow-y-auto">
         <FormSection
           title={lote.nome}
           actions={
@@ -201,8 +208,13 @@ export function AdicionarAnimaisLote({
             />
           </div>
 
-          <div className="max-h-[420px] overflow-y-auto rounded-2xl border border-border/70 bg-background/80">
-            {animaisFiltrados.length === 0 ? (
+          {animais && animaisFiltrados.length > 0 ? (
+            <p className="text-xs text-muted-foreground">Role a lista para ver mais animais.</p>
+          ) : null}
+          <div role="region" aria-label="Animais disponíveis" tabIndex={0} className="max-h-[min(35svh,420px)] overflow-y-auto rounded-2xl border border-border/70 bg-background/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+            {animais === undefined ? (
+              <div role="status" className="px-4 py-10 text-center text-sm text-muted-foreground">Carregando animais...</div>
+            ) : animaisFiltrados.length === 0 ? (
               <div className="px-4 py-10 text-center text-sm text-muted-foreground">
                 {search
                   ? "Nenhum animal encontrado para a busca atual."
@@ -263,8 +275,9 @@ export function AdicionarAnimaisLote({
 
           <SanitaryRestrictionNotice {...sanitary} regulatoryMessage={complianceBlockReason} />
         </FormSection>
+        </div>
 
-        <DialogFooter>
+        <DialogFooter className="shrink-0">
           <Button
             variant="outline"
             onClick={() => onOpenChange(false)}

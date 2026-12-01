@@ -110,8 +110,20 @@ function isLegacyAnimalLocationUpdate(op: Operation, event: Operation) {
   );
 }
 
+export interface LocalImportLine {
+  fazenda_id: string;
+  import_id: string;
+  entity: "animais" | "lotes" | "pastos";
+  line_number: number;
+  identity: string;
+  local_status: "not_submitted" | "queued" | "preview_error" | "retryable" | "conflict";
+  message?: string;
+  created_at: string;
+}
+
 export class OfflineDB extends Dexie {
   local_ownership!: Table<LocalOwnership, string>;
+  local_import_lines!: Table<LocalImportLine, [string, string, number]>;
   local_animal_edit_drafts_v2!: Table<AnimalEditDraft, [string, string, string]>;
 
   // State Stores (Cópia local para leitura)
@@ -940,6 +952,7 @@ export class OfflineDB extends Dexie {
     });
     this.version(40).stores({ local_animal_edit_drafts: null });
     this.version(41).stores({ local_animal_edit_drafts: "legacy_write_blocked" });
+    this.version(42).stores({ local_import_lines: "[fazenda_id+import_id+line_number], fazenda_id" });
   }
 }
 

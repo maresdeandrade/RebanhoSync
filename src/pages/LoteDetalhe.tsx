@@ -82,6 +82,12 @@ function formatDate(value: string | null | undefined) {
 }
 
 export default function LoteDetalhe() {
+  const { activeFarmId } = useAuth();
+  const { id } = useParams<{ id: string }>();
+  return <LoteDetalheContent key={JSON.stringify([activeFarmId, id])} />;
+}
+
+function LoteDetalheContent() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
 
@@ -428,6 +434,10 @@ export default function LoteDetalhe() {
       });
   }, [animais, lote, sanitaryAgendaAnimalsV2, sanitaryAgendaV2]);
 
+  if (id && activeFarmId && lote === undefined) {
+    return <p role="status" className="text-sm text-muted-foreground">Carregando lote...</p>;
+  }
+
   if (!id || !lote) {
     return (
       <div className="space-y-5">
@@ -445,7 +455,7 @@ export default function LoteDetalhe() {
     );
   }
 
-  const animaisCount = animais?.length ?? 0;
+  const animaisCount = animais?.length;
   const movementCompliance = regulatoryReadModel.flows.movementInternal;
   const movementBlocked = movementCompliance.blockerCount > 0;
   const movementWarning = movementCompliance.warningCount > 0;
@@ -465,7 +475,7 @@ export default function LoteDetalhe() {
             <StatusBadge tone="neutral">
               {lote.status ?? "Sem status"}
             </StatusBadge>
-            <StatusBadge tone="info">{animaisCount} animal(is)</StatusBadge>
+            {animaisCount === undefined ? <StatusBadge tone="neutral">Carregando animais</StatusBadge> : <StatusBadge tone="info">{animaisCount} animal(is)</StatusBadge>}
             {pasto ? (
               <StatusBadge tone="neutral">Pasto {pasto.nome}</StatusBadge>
             ) : null}
@@ -881,7 +891,9 @@ export default function LoteDetalhe() {
 
       {/* Animais do Lote */}
       <section id="animais-secao" className="scroll-mt-5">
-        {animaisCount === 0 ? (
+        {animaisCount === undefined ? (
+          <p role="status" className="text-sm text-muted-foreground">Carregando animais do lote...</p>
+        ) : animaisCount === 0 ? (
           <EmptyState
             icon={PawPrint}
             title="Lote sem animais"

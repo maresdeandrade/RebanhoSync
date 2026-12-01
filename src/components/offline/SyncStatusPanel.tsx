@@ -28,6 +28,7 @@ export function SyncStatusPanel({ summary }: SyncStatusPanelProps) {
     savedLocalCount: 0,
     syncingCount: 0,
     rejectionCount: 0,
+    historicalRejectionCount: 0,
     errorCount: 0,
     reconcileCount: 0,
     lastCompletedAt: undefined,
@@ -43,7 +44,7 @@ export function SyncStatusPanel({ summary }: SyncStatusPanelProps) {
           </div>
         </div>
 
-        {details.rejectionCount > 0 ? (
+        {(details.historicalRejectionCount ?? details.rejectionCount) > 0 ? (
           <Button asChild size="sm" variant="outline">
             <Link to="/reconciliacao">Abrir reconciliacao</Link>
           </Button>
@@ -64,6 +65,11 @@ export function SyncStatusPanel({ summary }: SyncStatusPanelProps) {
         {details.rejectionCount > 0 ? (
           <StatusBadge tone="danger">
             {details.rejectionCount} para revisar
+          </StatusBadge>
+        ) : null}
+        {(details.historicalRejectionCount ?? 0) > 0 ? (
+          <StatusBadge tone="neutral">
+            {details.historicalRejectionCount} no histórico de rejeições
           </StatusBadge>
         ) : null}
         {details.errorCount > 0 ? (

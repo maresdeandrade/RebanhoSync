@@ -45,6 +45,7 @@ export type ImportIssueSeverity = "error" | "warning";
 
 export type ImportV2Issue = {
   lineNumber: number;
+  displayIdentity?: string;
   field: string;
   code: string;
   message: string;
@@ -53,6 +54,7 @@ export type ImportV2Issue = {
 
 export type ImportV2LineResult = {
   lineNumber: number;
+  displayIdentity?: string;
   identity: string | null;
   status: ImportLineStatus;
   issues: ImportV2Issue[];
@@ -211,12 +213,9 @@ function issueFromParser(
 }
 
 function parseVersionContract(rawText: string, delimiter: "," | ";" | "\t") {
-  const lines = rawText
-    .replace(/^\uFEFF/, "")
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  const headers = (lines[0] ?? "")
+  const lines = rawText.replace(/^\uFEFF/, "").split(/\r?\n/).map((line) => line.trim());
+  const headerIndex = lines.findIndex(Boolean);
+  const headers = (lines[headerIndex] ?? "")
     .split(delimiter)
     .map(normalizeHeader);
   const schemaIndex = headers.indexOf("schema_version");
@@ -234,7 +233,7 @@ function parseVersionContract(rawText: string, delimiter: "," | ";" | "\t") {
       sourceTemplateVersion: "invalid",
       issues: [
         {
-          lineNumber: 1,
+          lineNumber: headerIndex + 1,
           field: "template_version",
           code: "VERSION_HEADERS_INCOMPLETE",
           message:
@@ -246,7 +245,8 @@ function parseVersionContract(rawText: string, delimiter: "," | ";" | "\t") {
   }
 
   const versionIssues: ImportV2Issue[] = [];
-  for (let index = 1; index < lines.length; index += 1) {
+  for (let index = headerIndex + 1; index < lines.length; index += 1) {
+    if (!lines[index]) continue;
     const cells = lines[index]!.split(delimiter).map((cell) => cell.trim());
     const schemaVersion = cells[schemaIndex] ?? "";
     const templateVersion = cells[templateIndex] ?? "";
@@ -339,6 +339,12 @@ function createBase(input: ImportV2BaseInput, entity: ImportEntity) {
     .map((line) => line.trim())
     .filter(Boolean).length;
   const totalLines = Math.max(0, rawDataLines - 1);
+  const displayByLine = new Map<number, string>();
+  for (const row of parsed.rows) {
+    const display = "identificacao" in row ? row.identificacao : row.nome;
+    displayByLine.set(row.lineNumber, display);
+  }
+  for (const issue of parsed.issues) if (issue.displayIdentity) displayByLine.set(issue.lineNumber, issue.displayIdentity);
   const issues = [
     ...validateFileLimits(input.rawText, totalLines),
     ...sourceVersion.issues,
@@ -346,6 +352,7 @@ function createBase(input: ImportV2BaseInput, entity: ImportEntity) {
   ];
   return {
     parsed,
+    displayByLine,
     sourceTemplateVersion: sourceVersion.sourceTemplateVersion,
     totalLines,
     issues,
@@ -378,6 +385,7 @@ function error(
 
 function createLineResult(input: {
   lineNumber: number;
+  displayIdentity?: string;
   identity: string | null;
   issues?: ImportV2Issue[];
   warnings?: ImportV2Issue[];
@@ -386,6 +394,7 @@ function createLineResult(input: {
   const issues = input.issues ?? [];
   return {
     lineNumber: input.lineNumber,
+    displayIdentity: input.displayIdentity,
     identity: input.identity,
     status: issues.length > 0 ? "rejected" : "valid",
     issues,
@@ -396,12 +405,14 @@ function createLineResult(input: {
 
 function conflictLineResult(input: {
   lineNumber: number;
+  displayIdentity?: string;
   identity: string;
   issue: ImportV2Issue;
   warnings?: ImportV2Issue[];
 }): ImportV2LineResult {
   return {
     lineNumber: input.lineNumber,
+    displayIdentity: input.displayIdentity,
     identity: input.identity,
     status: "conflict",
     issues: [input.issue],
@@ -565,8 +576,10 @@ function pastoIdentityId(fazendaId: string, identity: string) {
   return deterministicImportUuid(`pasto|${fazendaId}|${identity}`);
 }
 
-function loteIdentityId(fazendaId: string, identity: string) {
-  return deterministicImportUuid(`lote|${fazendaId}|${identity}`);
+function loteIdentityId(fazendaId: string, identity: string, importKey: string | null) {
+  return deterministicImportUuid(importKey
+    ? `lote|${fazendaId}|key|${normalizeLookupValue(importKey)}`
+    : `lote|${fazendaId}|${identity}`);
 }
 
 export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Preview {
@@ -584,9 +597,11 @@ export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Prev
       .filter((animal) => animal.rfid)
       .map((animal) => [normalizeLookupValue(animal.rfid!), animal]),
   );
-  const loteByName = new Map(
-    existingLotes.map((lote) => [normalizeLookupValue(lote.nome), lote]),
-  );
+  const lotesByName = new Map<string, typeof existingLotes>();
+  for (const lote of existingLotes) {
+    const key = normalizeLookupValue(lote.nome);
+    lotesByName.set(key, [...(lotesByName.get(key) ?? []), lote]);
+  }
   const rowsByIdentifier = new Map(
     (base.parsed.rows as AnimalImportRow[]).map((row) => [
       normalizeAnimalIdentifier(row.identificacao),
@@ -596,6 +611,7 @@ export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Prev
   const seenRfid = new Map<string, number>();
   const lineResults: ImportV2LineResult[] = base.issues.map((issue) => ({
     lineNumber: issue.lineNumber,
+    displayIdentity: base.displayByLine.get(issue.lineNumber),
     identity: null,
     status: "rejected",
     issues: [issue],
@@ -670,8 +686,11 @@ export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Prev
 
     let loteId: string | null = null;
     if (row.loteNome) {
-      const lote = loteByName.get(normalizeLookupValue(row.loteNome));
-      if (!lote) {
+      const matches = lotesByName.get(normalizeLookupValue(row.loteNome)) ?? [];
+      if (matches.length > 1) {
+        rowIssues.push(error(row.lineNumber, "lote", "REFERENCE_AMBIGUOUS",
+          `Há mais de um lote chamado "${row.loteNome}"; use nomes distintos para resolver a referência.`));
+      } else if (matches.length === 0) {
         rowIssues.push(
           error(
             row.lineNumber,
@@ -681,7 +700,7 @@ export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Prev
           ),
         );
       } else {
-        loteId = lote.id;
+        loteId = matches[0]!.id;
       }
     } else {
       warnings.push(
@@ -787,6 +806,7 @@ export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Prev
       rowIssues.length > 0
         ? {
             lineNumber: row.lineNumber,
+            displayIdentity: row.identificacao,
             identity,
             status: "rejected",
             issues: rowIssues,
@@ -794,11 +814,47 @@ export function previewAnimalsImportV2(input: AnimalImportV2Input): ImportV2Prev
           }
         : createLineResult({
             lineNumber: row.lineNumber,
+            displayIdentity: row.identificacao,
             identity,
             warnings,
             operation,
           }),
     );
+  }
+
+  // A dependent must not be queued when its imported parent cannot be queued.
+  // Existing parents remain valid even if a file row conflicts with their identity.
+  const existingIds = new Set(existingAnimals.map((animal) => animal.id));
+  const byId = new Map(lineResults.filter((line) => line.identity).map((line) => [
+    animalIdentityId(input.fazendaId, line.identity!), line,
+  ]));
+  const pending = new Set(lineResults.filter((line) => line.status === "valid" && line.operation));
+  const waiting = new Map<ImportV2LineResult, number>();
+  const dependents = new Map<string, ImportV2LineResult[]>();
+  for (const line of pending) {
+    const record = line.operation!.record;
+    const parents = new Set([record.pai_id, record.mae_id].filter(
+      (id): id is string => typeof id === "string" && byId.has(id) && !existingIds.has(id),
+    ));
+    waiting.set(line, parents.size);
+    for (const id of parents) dependents.set(id, [...(dependents.get(id) ?? []), line]);
+  }
+  const ready = [...pending].filter((line) => waiting.get(line) === 0);
+  for (let index = 0; index < ready.length; index += 1) {
+    const line = ready[index]!;
+    pending.delete(line);
+    const id = String(line.operation!.record.id);
+    for (const dependent of dependents.get(id) ?? []) {
+      const remaining = waiting.get(dependent)! - 1;
+      waiting.set(dependent, remaining);
+      if (remaining === 0) ready.push(dependent);
+    }
+  }
+  for (const line of pending) {
+    line.status = "rejected";
+    line.issues.push(error(line.lineNumber, "genealogia", "GENEALOGY_DEPENDENCY_INVALID",
+      "Genealogia circular ou progenitor da planilha rejeitado; corrija as linhas relacionadas."));
+    line.operation = undefined;
   }
 
   return finalizePreview({
@@ -819,6 +875,7 @@ export function previewPastosImportV2(input: PastoImportV2Input): ImportV2Previe
   );
   const lineResults: ImportV2LineResult[] = base.issues.map((issue) => ({
     lineNumber: issue.lineNumber,
+    displayIdentity: base.displayByLine.get(issue.lineNumber),
     identity: null,
     status: "rejected",
     issues: [issue],
@@ -833,6 +890,7 @@ export function previewPastosImportV2(input: PastoImportV2Input): ImportV2Previe
       lineResults.push(
         conflictLineResult({
           lineNumber: row.lineNumber,
+          displayIdentity: row.nome,
           identity,
           issue: error(
             row.lineNumber,
@@ -884,6 +942,7 @@ export function previewPastosImportV2(input: PastoImportV2Input): ImportV2Previe
     lineResults.push(
       createLineResult({
         lineNumber: row.lineNumber,
+        displayIdentity: row.nome,
         identity,
         warnings,
         operation: { table: "pastos", action: "INSERT", record },
@@ -904,12 +963,12 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
   const existingLotes = activeRecords(input.existing?.lotes, input.fazendaId);
   const existingPastos = activeRecords(input.existing?.pastos, input.fazendaId);
   const existingAnimals = activeRecords(input.existing?.animais, input.fazendaId);
-  const existingNames = new Map(
-    existingLotes.map((lote) => [normalizeLookupValue(lote.nome), lote]),
-  );
-  const pastoByName = new Map(
-    existingPastos.map((pasto) => [normalizeLookupValue(pasto.nome), pasto]),
-  );
+  const existingIds = new Set(existingLotes.map((lote) => lote.id));
+  const pastosByName = new Map<string, typeof existingPastos>();
+  for (const pasto of existingPastos) {
+    const key = normalizeLookupValue(pasto.nome);
+    pastosByName.set(key, [...(pastosByName.get(key) ?? []), pasto]);
+  }
   const animalByIdentifier = new Map(
     existingAnimals
       .filter((animal) => typeof animal.identificacao === "string")
@@ -920,6 +979,7 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
   );
   const lineResults: ImportV2LineResult[] = base.issues.map((issue) => ({
     lineNumber: issue.lineNumber,
+    displayIdentity: base.displayByLine.get(issue.lineNumber),
     identity: null,
     status: "rejected",
     issues: [issue],
@@ -930,20 +990,18 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
     const identity = normalizeLookupValue(row.nome);
     const rowIssues: ImportV2Issue[] = [];
     const warnings: ImportV2Issue[] = [];
-    if (existingNames.has(identity)) {
-      rowIssues.push(
-        error(
-          row.lineNumber,
-          "nome",
-          "IDENTITY_EXISTS",
-          `Lote "${row.nome}" já existe na fazenda ativa.`,
-        ),
-      );
+    const id = loteIdentityId(input.fazendaId, identity, row.chaveImportacao);
+    if (existingIds.has(id)) {
+      rowIssues.push(error(row.lineNumber, "nome", "IDENTITY_EXISTS",
+        `Esta identidade de importação já foi usada para um lote; confira "${row.nome}".`));
     }
     let pastoId: string | null = null;
     if (row.pastoNome) {
-      const pasto = pastoByName.get(normalizeLookupValue(row.pastoNome));
-      if (!pasto) {
+      const matches = pastosByName.get(normalizeLookupValue(row.pastoNome)) ?? [];
+      if (matches.length > 1) {
+        rowIssues.push(error(row.lineNumber, "pasto", "REFERENCE_AMBIGUOUS",
+          `Há mais de um pasto chamado "${row.pastoNome}"; use nomes distintos para resolver a referência.`));
+      } else if (matches.length === 0) {
         rowIssues.push(
           error(
             row.lineNumber,
@@ -953,7 +1011,7 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
           ),
         );
       } else {
-        pastoId = pasto.id;
+        pastoId = matches[0]!.id;
       }
     } else {
       warnings.push(
@@ -995,6 +1053,7 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
     if (rowIssues.length > 0) {
       lineResults.push({
         lineNumber: row.lineNumber,
+        displayIdentity: row.nome,
         identity,
         status: "rejected",
         issues: rowIssues,
@@ -1006,7 +1065,7 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
       fazendaId: input.fazendaId,
       recordedAt: new Date().toISOString(),
       draft: {
-        id: loteIdentityId(input.fazendaId, identity),
+        id,
         nome: row.nome,
         status: row.status,
         pastoId,
@@ -1025,6 +1084,7 @@ export function previewLotesImportV2(input: LoteImportV2Input): ImportV2Preview 
     lineResults.push(
       createLineResult({
         lineNumber: row.lineNumber,
+        displayIdentity: row.nome,
         identity,
         warnings,
         operation: { table: "lotes", action: "INSERT", record },

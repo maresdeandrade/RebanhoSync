@@ -3,6 +3,7 @@ import "@testing-library/jest-dom";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 
 import LoteDetalhe from "@/pages/LoteDetalhe";
@@ -134,6 +135,51 @@ describe("LoteDetalhe page", () => {
     } as unknown as ReturnType<typeof useAuth>);
   });
 
+  it("descarta snapshots e estado da fazenda anterior ao trocar de fazenda", () => {
+    let farm = "farm-A";
+    mockedUseAuth.mockImplementation(() => ({ activeFarmId: farm, farmLifecycleConfig: { weightFreshnessDays: 90 } }) as ReturnType<typeof useAuth>);
+    mockedUseLiveQuery.mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      const [snapshot] = useState(() => source.includes("readLoteInActiveFarm")
+        ? { id: "lote-1", fazenda_id: farm, nome: `Lote ${farm}`, status: "ativo", payload: {} }
+        : source.includes("readLocalSanitaryProtocolCatalogV2") ? emptyCatalog
+        : source.includes("loadRegulatorySurfaceSource") ? null : []);
+      return snapshot;
+    }) as typeof useLiveQuery);
+    const view = () => <MemoryRouter initialEntries={["/lotes/lote-1"]}><Routes><Route path="/lotes/:id" element={<LoteDetalhe />} /></Routes></MemoryRouter>;
+    const { rerender } = render(view());
+    expect(screen.getByRole("heading", { name: "Lote farm-A" })).toBeInTheDocument();
+    farm = "farm-B"; rerender(view());
+    expect(screen.queryByRole("heading", { name: "Lote farm-A" })).not.toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Lote farm-B" })).toBeInTheDocument();
+  });
+
+  it("distingue carregamento do lote da ausência confirmada", () => {
+    mockedUseLiveQuery.mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      if (source.includes("readLoteInActiveFarm")) return undefined;
+      if (source.includes("loadRegulatorySurfaceSource")) return null;
+      return [];
+    }) as typeof useLiveQuery);
+    render(<MemoryRouter initialEntries={["/lotes/lote-1"]}><Routes><Route path="/lotes/:id" element={<LoteDetalhe />} /></Routes></MemoryRouter>);
+    expect(screen.getByText("Carregando lote...")).toBeInTheDocument();
+    expect(screen.queryByText("Lote não encontrado")).not.toBeInTheDocument();
+  });
+
+  it("não apresenta lote vazio enquanto a contagem de animais carrega", () => {
+    mockedUseLiveQuery.mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      if (source.includes("readLoteInActiveFarm")) return { id: "lote-1", fazenda_id: "farm-1", nome: "Recria", status: "ativo", payload: {} };
+      if (source.includes("db.state_animais.where") && source.includes("lote_id")) return undefined;
+      if (source.includes("loadRegulatorySurfaceSource")) return null;
+      return [];
+    }) as typeof useLiveQuery);
+    render(<MemoryRouter initialEntries={["/lotes/lote-1"]}><Routes><Route path="/lotes/:id" element={<LoteDetalhe />} /></Routes></MemoryRouter>);
+    expect(screen.getByText("Carregando animais do lote...")).toBeInTheDocument();
+    expect(screen.queryByText("Lote sem animais")).not.toBeInTheDocument();
+    expect(screen.queryByText("0 animal(is)")).not.toBeInTheDocument();
+  });
+
   it("não atribui ao lote evento anterior à entrada do animal", () => {
     const lote = { id: "lote-1", fazenda_id: "farm-1", nome: "Recria", status: "ativo", payload: {} };
     const animal = { id: "animal-1", fazenda_id: "farm-1", identificacao: "BR-1", status: "ativo", sexo: "F", lote_id: "lote-1", payload: {} };
@@ -227,7 +273,7 @@ describe("LoteDetalhe page", () => {
   it("nao renderiza lote de outra fazenda", () => {
     mockedUseLiveQuery.mockImplementation(((query) => {
       const source = typeof query === "function" ? query.toString() : "";
-      if (source.includes("readLoteInActiveFarm")) return undefined;
+      if (source.includes("readLoteInActiveFarm")) return null;
       if (source.includes("loadRegulatorySurfaceSource")) return null;
       return [];
     }) as typeof useLiveQuery);

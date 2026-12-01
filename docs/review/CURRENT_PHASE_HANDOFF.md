@@ -3,8 +3,8 @@
 Atualizado em: 2026-11-27
 
 Status: **Fase 24 ativa; #303 integrada; #304 integrada e publicada; frente produto–classe encerrada; produto em desenvolvimento, sem homologação operacional ampla declarada**
-Próxima fase: **Fase 24 — mantida; nenhuma próxima frente definida nesta consolidação documental.** Implementação, curadoria e publicação produto–classe encerradas; sem nova fase ou certificação automática.
-Baseline integrada confirmada: `main@157376d90b3f3ac6ccfe806d98f1de37b2007644` (#305). #303/#304 integradas; gate da entrega produto–classe preservado. J04/Bloco 1 permanecem locais, ainda não publicados.
+Próxima fase: **Fase 24 — mantida; consolidação local do Grupo B, sem iniciar J11.** Implementação, curadoria e publicação produto–classe permanecem encerradas, sem nova certificação automática.
+Baseline integrada confirmada: `main@218add678eeb25114f4ec9f140668bfb1d4eb46a` (merge #320); J06–J10 integradas. Grupo B permanece em consolidação local, sem publicação. #303/#304 integradas; gate da entrega produto–classe preservado.
 Baseline autoritativo de saída da Fase 24.0: `main@93c3d1dd8401488139454c69c2a6595ae46abaa5`
 Baseline de fechamento da F24.2: `main@41ffd254251bdcbf7ce440da9431ada2dfeaf993`
 Baseline auditada para o closeout da F24.3: `main@ddd1ba3c2a5fb8055027723c0b9b3c83abe449d5`
@@ -23,6 +23,46 @@ Baseline de abertura da Fase 19: `main@b07a1252a6436a413f9562a7f9079269cb49d026`
 Commit integrado da Fase 17: `797f84d3aa49f424bf0b6ca013e416c61f24c41e`
 Fase anterior: **Fase 22 — Eficiência Produtiva e Econômica (CLOSED)**
 Fase atual: **Fase 24 — Release Hardening / Scale Readiness**
+
+## Continuidade J06–J10 — 01/12/2026
+
+J06 a J10 estão integradas, e `main@218add678eeb25114f4ec9f140668bfb1d4eb46a`
+inclui também o merge da #320 (membros e recuperação de senha). A seção J07 abaixo registra o estado anterior à integração;
+#312 foi integrada em `6c849142be44a25b0c0abf4001aaeba3ce54b4b1`, #313 em
+`33255c5b15db13493fb6d20840e24a969c525c1f` e #317 em
+`f4030c21c28ce008f296d65c50dd5ceabf5645eb`. A #311 foi integrada em
+`e49be5722e36c9379d4c00c43f4021d9864ea2e4`.
+
+O inventário somente de leitura do banco local persistente das jornadas tem 85
+migrations registradas e não inclui `20261128000000` e `20261129050100`
+(membros/convites), `20261130005013` (J10) nem `20261201041713` (Grupo B).
+A lista não comprova o estado de outros ambientes.
+A consolidação do Grupo B é um patch local sobre essa baseline; não implica
+integração, implantação ou início da J11. Publicação automática deve permanecer
+suspensa conforme o contexto de continuidade; verificar a configuração antes de integrar. A futura implantação exige
+conferir colisões e ciclos existentes e coordenar banco, Edge e frontend.
+
+### Grupo B — consolidação local
+
+O patch local resolve B-01/B-02 com chave de identificação por fazenda no
+PostgreSQL e Dexie, proteção genealógica e tratamento de dependências de
+importação. B-03 preserva rejeições e distingue a revisão humana da aplicação
+confirmada; fila e obrigações continuam independentes. B-04/B-05/B-08 cobrem
+erros e resultados por linha, histórico local Dexie v42, normalização e nomes
+ambíguos. B-06/B-09 distinguem carregamento, vazio e cobertura e melhoram a
+rolagem do diálogo coletivo. B-07 atualiza este handoff e os contratos de
+animais e sync. Alterações permanecem não commitadas e não implantadas.
+
+A validação em stack Supabase descartável aplicou todas as migrations e executou
+concorrência, isolamento e baseline funcional com a #320. Antes da atualização
+da base, a suíte focal de 22 arquivos passou 183 testes; após a #320, 37 testes
+de membros, recuperação e ownership passaram. A revisão independente encontrou e acompanhou correções de
+ownership, troca de fazenda, ACK e apresentação. O build em desenvolvimento
+passou; build de produção com backend local foi bloqueado pelo guard esperado.
+A implantação futura exige inspecionar dados e perfis preservados, suspender
+operações e coordenar as migrations pendentes de membros/convites, J10 e Grupo B
+em ordem, seguidas de verificação, Edge e frontend, sem assumir que o banco
+das jornadas ou outros ambientes já foram atualizados.
 
 ## J07 — Importação coletiva — 27/11/2026
 
@@ -46,7 +86,7 @@ Fatos confirmados:
 A validação local executou 51 testes J07 e, após o bloqueio da CI, a correção da fixture
 passou em 15 testes diretamente relacionados (15/15 em dois arquivos). O HEAD
 `2d85fea61a1463b6a4e20a09439388aa4817856f` passou `Required validation`; a branch recebeu
-localmente `origin/main` em `e49be5722e36c9379c3d4b00c43f4021d9864ea2e4` para resolver
+localmente `origin/main` em `e49be5722e36c9379d4c00c43f4021d9864ea2e4` para resolver
 conflitos, portanto o HEAD combinado precisa de nova CI após publicação.
 
 Ressalvas não bloqueantes da fase: colisões normalizadas concorrentes entre dispositivos não
@@ -57,7 +97,7 @@ início da J08.
 
 Em paralelo, a [PR #311](https://github.com/maresdeandrade/RebanhoSync/pull/311),
 `fix: clarify farm setup and synchronization status`, foi integrada pelo merge
-`e49be5722e36c9379c3d4b00c43f4021d9864ea2e4`. Ela não integra o diff da J07 e não
+`e49be5722e36c9379d4c00c43f4021d9864ea2e4`. Ela não integra o diff da J07 e não
 certifica nem altera os limites remotos da Importação V2.
 
 ## Integração J04 e Bloco 1 — 21/11/2026

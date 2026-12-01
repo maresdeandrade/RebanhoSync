@@ -109,6 +109,33 @@ describe("AdicionarAnimaisLote bulk feedback", () => {
     await db.state_lotes.delete(targetLotId);
   });
 
+  it("apresenta carregamento antes da lista e identifica a região rolável", async () => {
+    await seedAnimals(12);
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    expect(screen.getByText("Carregando animais...")).toBeTruthy();
+    expect(screen.queryByText("Nenhum animal disponivel fora deste lote.")).toBeNull();
+    expect(await screen.findByText("BOV-12")).toBeTruthy();
+    expect(screen.getByRole("region", { name: "Animais disponíveis" }).getAttribute("tabindex")).toBe("0");
+    expect(screen.getByText("Role a lista para ver mais animais.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Adicionar 0" })).toBeTruthy();
+  });
+
+  it("limpa a seleção e a lista da fazenda anterior ao trocar de destino", async () => {
+    await seedAnimals(1);
+    await db.state_animais.put({ ...buildAnimal(2), fazenda_id: "farm-B", lote_id: null });
+    const user = userEvent.setup();
+    const view = (destination: typeof lote) => <AdicionarAnimaisLote lote={destination} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />;
+    const { rerender } = render(view(lote));
+    await screen.findByText("BOV-01");
+    await user.click(screen.getByRole("checkbox"));
+    expect(screen.getByRole("button", { name: "Adicionar 1" })).toBeTruthy();
+    auth.farm = "farm-B";
+    rerender(view({ id: "lot-B", fazenda_id: "farm-B", nome: "Lote B" }));
+    expect(screen.queryByText("BOV-01")).toBeNull();
+    expect(screen.getByRole("button", { name: "Adicionar 0" })).toBeTruthy();
+    expect(await screen.findByText("BOV-02")).toBeTruthy();
+  });
+
   it("exclui da seleção animais mortos, vendidos e retirados", async () => {
     const statuses = ["morto", "vendido", "retirado"] as const;
     await db.state_animais.bulkPut(statuses.map((status, index) => ({
@@ -158,8 +185,7 @@ describe("AdicionarAnimaisLote bulk feedback", () => {
     await selectAllVisibleAnimals(user);
     auth.farm = "outra-fazenda";
     rerender(view());
-    await user.click(screen.getByRole("button", { name: "Adicionar 1" }));
-    await waitFor(() => expect(showError).toHaveBeenCalledWith("Lote de destino indisponível ou inativo."));
+    expect(screen.queryByRole("dialog")).toBeNull();
     expect(createGesture).not.toHaveBeenCalled();
   });
 

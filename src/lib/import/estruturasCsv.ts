@@ -3,6 +3,7 @@ import { normalizeLookupValue } from "./animaisCsv";
 
 export type StructureImportIssue = {
   lineNumber: number;
+  displayIdentity?: string;
   field: string;
   message: string;
 };
@@ -26,6 +27,7 @@ export type PastoImportRow = {
 export type LoteImportRow = {
   lineNumber: number;
   nome: string;
+  chaveImportacao: string | null;
   status: LoteStatusEnum;
   pastoNome: string | null;
   touroTag: string | null;
@@ -67,6 +69,7 @@ const PASTO_HEADER_ALIASES: Record<string, string[]> = {
 };
 
 const LOTE_HEADER_ALIASES: Record<string, string[]> = {
+  chaveImportacao: ["chave_importacao"],
   nome: ["nome", "lote", "nome_lote"],
   status: ["status", "situacao"],
   pastoNome: ["pasto", "nome_pasto", "pasto_nome"],
@@ -227,17 +230,15 @@ function buildEmptyResult<Row>(
 export function parsePastoImportCsv(
   text: string,
 ): StructureImportParseResult<PastoImportRow> {
-  const sanitizedText = text.replace(/^\uFEFF/, "").trim();
-  if (!sanitizedText) {
+  const sanitizedText = text.replace(/^\uFEFF/, "");
+  if (!sanitizedText.trim()) {
     return buildEmptyResult("Arquivo vazio. Envie um CSV com cabecalho.");
   }
 
   const delimiter = detectDelimiter(sanitizedText);
-  const lines = sanitizedText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const headers = splitCsvLine(lines[0], delimiter).map(normalizeHeader);
+  const lines = sanitizedText.split(/\r?\n/).map((line) => line.trim());
+  const headerIndex = lines.findIndex((line) => line.length > 0);
+  const headers = splitCsvLine(lines[headerIndex], delimiter).map(normalizeHeader);
   const issues: StructureImportIssue[] = [];
 
   const nomeIndex = findHeaderIndex(headers, PASTO_HEADER_ALIASES, "nome");
@@ -245,7 +246,7 @@ export function parsePastoImportCsv(
 
   if (nomeIndex === -1) {
     issues.push({
-      lineNumber: 1,
+      lineNumber: headerIndex + 1,
       field: "nome",
       message: "Cabecalho obrigatorio ausente: nome.",
     });
@@ -253,7 +254,7 @@ export function parsePastoImportCsv(
 
   if (areaIndex === -1) {
     issues.push({
-      lineNumber: 1,
+      lineNumber: headerIndex + 1,
       field: "area_ha",
       message: "Cabecalho obrigatorio ausente: area_ha.",
     });
@@ -285,7 +286,8 @@ export function parsePastoImportCsv(
   const rows: PastoImportRow[] = [];
   const seenNames = new Map<string, number>();
 
-  for (let lineIndex = 1; lineIndex < lines.length; lineIndex += 1) {
+  for (let lineIndex = headerIndex + 1; lineIndex < lines.length; lineIndex += 1) {
+    if (!lines[lineIndex]) continue;
     const lineNumber = lineIndex + 1;
     const cells = splitCsvLine(lines[lineIndex], delimiter);
     const nome = readCell(cells, nomeIndex);
@@ -412,29 +414,34 @@ export function parsePastoImportCsv(
     });
   }
 
+  for (const issue of issues) {
+    if (issue.lineNumber > headerIndex + 1) {
+      const cells = splitCsvLine(lines[issue.lineNumber - 1] ?? "", delimiter);
+      const identity = readCell(cells, nomeIndex);
+      if (identity) issue.displayIdentity = identity;
+    }
+  }
   return { delimiter, headers, rows, issues };
 }
 
 export function parseLoteImportCsv(
   text: string,
 ): StructureImportParseResult<LoteImportRow> {
-  const sanitizedText = text.replace(/^\uFEFF/, "").trim();
-  if (!sanitizedText) {
+  const sanitizedText = text.replace(/^\uFEFF/, "");
+  if (!sanitizedText.trim()) {
     return buildEmptyResult("Arquivo vazio. Envie um CSV com cabecalho.");
   }
 
   const delimiter = detectDelimiter(sanitizedText);
-  const lines = sanitizedText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
-  const headers = splitCsvLine(lines[0], delimiter).map(normalizeHeader);
+  const lines = sanitizedText.split(/\r?\n/).map((line) => line.trim());
+  const headerIndex = lines.findIndex((line) => line.length > 0);
+  const headers = splitCsvLine(lines[headerIndex], delimiter).map(normalizeHeader);
   const issues: StructureImportIssue[] = [];
 
   const nomeIndex = findHeaderIndex(headers, LOTE_HEADER_ALIASES, "nome");
   if (nomeIndex === -1) {
     issues.push({
-      lineNumber: 1,
+      lineNumber: headerIndex + 1,
       field: "nome",
       message: "Cabecalho obrigatorio ausente: nome.",
     });
@@ -444,6 +451,7 @@ export function parseLoteImportCsv(
     return { delimiter, headers, rows: [], issues };
   }
 
+  const chaveIndex = findHeaderIndex(headers, LOTE_HEADER_ALIASES, "chaveImportacao");
   const statusIndex = findHeaderIndex(headers, LOTE_HEADER_ALIASES, "status");
   const pastoIndex = findHeaderIndex(headers, LOTE_HEADER_ALIASES, "pastoNome");
   const touroTagIndex = findHeaderIndex(headers, LOTE_HEADER_ALIASES, "touroTag");
@@ -454,12 +462,14 @@ export function parseLoteImportCsv(
   );
 
   const rows: LoteImportRow[] = [];
-  const seenNames = new Map<string, number>();
+  const seenKeys = new Set<string>();
 
-  for (let lineIndex = 1; lineIndex < lines.length; lineIndex += 1) {
+  for (let lineIndex = headerIndex + 1; lineIndex < lines.length; lineIndex += 1) {
+    if (!lines[lineIndex]) continue;
     const lineNumber = lineIndex + 1;
     const cells = splitCsvLine(lines[lineIndex], delimiter);
     const nome = readCell(cells, nomeIndex);
+    const chaveImportacao = readCell(cells, chaveIndex);
     const statusValue = readCell(cells, statusIndex);
     const pastoNome = readCell(cells, pastoIndex);
     const touroTag = readCell(cells, touroTagIndex);
@@ -474,17 +484,6 @@ export function parseLoteImportCsv(
       continue;
     }
 
-    const normalizedName = normalizeLookupValue(nome);
-    const previousLine = seenNames.get(normalizedName);
-    if (previousLine) {
-      issues.push({
-        lineNumber,
-        field: "nome",
-        message: `Nome duplicado na planilha. Ja informado na linha ${previousLine}.`,
-      });
-      continue;
-    }
-
     const status = statusValue ? normalizeLoteStatus(statusValue) : "ativo";
     if (statusValue && !status) {
       issues.push({
@@ -495,10 +494,16 @@ export function parseLoteImportCsv(
       continue;
     }
 
-    seenNames.set(normalizedName, lineNumber);
+    const stableKey = chaveImportacao ? `key:${normalizeLookupValue(chaveImportacao)}` : `name:${normalizeLookupValue(nome)}`;
+    if (seenKeys.has(stableKey)) {
+      issues.push({ lineNumber, field: "chave_importacao", message: "Identidade duplicada na planilha. Informe chaves de importação distintas e estáveis para lotes homônimos." });
+      continue;
+    }
+    seenKeys.add(stableKey);
     rows.push({
       lineNumber,
       nome,
+      chaveImportacao: chaveImportacao || null,
       status,
       pastoNome: pastoNome || null,
       touroTag: touroTag || null,
@@ -506,5 +511,12 @@ export function parseLoteImportCsv(
     });
   }
 
+  for (const issue of issues) {
+    if (issue.lineNumber > headerIndex + 1) {
+      const cells = splitCsvLine(lines[issue.lineNumber - 1] ?? "", delimiter);
+      const identity = readCell(cells, nomeIndex);
+      if (identity) issue.displayIdentity = identity;
+    }
+  }
   return { delimiter, headers, rows, issues };
 }
