@@ -21,6 +21,8 @@ export default defineConfig({
       // Opt-in harnesses require their own inspected local stack (54421/54422).
       "tests/codex/block1-concurrency.local.test.mjs",
       "tests/codex/block1-browser.local.test.mjs",
+      // Opt-in J04 RLS harness requires its own isolated stack (55421/55422).
+      "tests/codex/farm-invites-rls.local.test.mjs",
     ],
   },
   resolve: {
