@@ -1,8 +1,9 @@
 import { createRoot } from "react-dom/client";
 // DS §3.1 — Inter variable font (offline-safe, via @fontsource-variable/inter)
 import "@fontsource-variable/inter";
-import App from "./App.tsx";
 import "./globals.css";
+import "./lib/auth/passwordRecoveryBootstrap";
+import App from "./App.tsx";
 import { AuthProvider } from "@/hooks/useAuth";
 import { Toaster as SonnerToaster } from "@/components/ui/sonner";
 import { Toaster as AppToaster } from "@/components/ui/toaster";

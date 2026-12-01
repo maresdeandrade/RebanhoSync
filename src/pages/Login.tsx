@@ -134,6 +134,12 @@ const Login = () => {
             </Button>
 
             <div className="text-center text-sm">
+              <Link to="/forgot-password" className="text-primary hover:underline">
+                Esqueci minha senha
+              </Link>
+            </div>
+
+            <div className="text-center text-sm">
               Não tem uma conta?{" "}
               <Link
                 to={getInviteAuthPath("signup", search)}

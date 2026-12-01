@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, Copy, Link2, Mail, Phone } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -49,6 +50,11 @@ export const InviteMemberDialog = ({
   const [copied, setCopied] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
   const { toast } = useToast();
+  const effectiveRole: Role = callerRole === "owner" ? role : "cowboy";
+
+  useEffect(() => {
+    if (callerRole !== "owner") setRole("cowboy");
+  }, [callerRole]);
 
   const resetState = () => {
     setEmail("");
@@ -85,7 +91,7 @@ export const InviteMemberDialog = ({
         _fazenda_id: fazendaId,
         _email: email.trim().toLowerCase() || null,
         _phone: phone.trim() || null,
-        _role: role,
+        _role: effectiveRole,
       });
 
       if (error) throw error;
@@ -143,6 +149,7 @@ export const InviteMemberDialog = ({
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>Convidar membro</DialogTitle>
+          <DialogDescription>Gere um convite para integrar uma pessoa à equipe desta fazenda.</DialogDescription>
         </DialogHeader>
 
         {!inviteLink ? (
@@ -191,24 +198,22 @@ export const InviteMemberDialog = ({
                 <div className="space-y-2">
                   <Label>Papel inicial</Label>
                   <Select
-                    value={role}
+                    value={effectiveRole}
                     onValueChange={(value) => setRole(value as Role)}
                   >
                     <SelectTrigger>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      {callerRole === "owner" ? (
-                        <SelectItem value="owner">Proprietário</SelectItem>
-                      ) : null}
-                      <SelectItem value="manager">Gerente</SelectItem>
+                      {callerRole === "owner" ? <SelectItem value="owner">Proprietário</SelectItem> : null}
+                      {callerRole === "owner" ? <SelectItem value="manager">Gerente</SelectItem> : null}
                       <SelectItem value="cowboy">Operador</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
 
                 <div className="flex flex-wrap gap-2">
-                  <StatusBadge tone="neutral">{role === "owner" ? "Proprietário" : role === "manager" ? "Gerente" : "Operador"}</StatusBadge>
+                  <StatusBadge tone="neutral">{effectiveRole === "owner" ? "Proprietário" : effectiveRole === "manager" ? "Gerente" : "Operador"}</StatusBadge>
                   <StatusBadge tone="info">Expira em 7 dias</StatusBadge>
                 </div>
               </div>

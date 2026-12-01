@@ -1,8 +1,8 @@
 # Primeiro acesso e primeira fazenda
 
-Atualizado em: 2026-11-21
+Atualizado em: 2026-12-01
 
-**Disponibilidade:** este capítulo descreve o Bloco 1 validado localmente. As correções ainda dependem de integração e publicação para chegar ao ambiente remoto. Consulte o [estado do projeto](../../context/PROJECT_STATUS.md#estado-atual).
+**Disponibilidade:** este capítulo descreve fluxos validados no candidato local, ainda sem integração ou publicação remota. Consulte o [estado do projeto](../../context/PROJECT_STATUS.md#estado-atual).
 
 ## Para que serve e onde começar
 
@@ -21,7 +21,7 @@ O cadastro cria uma conta pessoal. Criar uma fazenda exige que sua conta esteja 
 5. Se aparecer a orientação para confirmar o cadastro por email, siga-a e depois entre. O ambiente pode permitir entrada imediata; a criação da conta não cria uma fazenda automaticamente.
 6. Para entrar, informe **E-mail** e **Senha** e selecione **Entrar**.
 
-Não compartilhe a senha. A tela atual não oferece **Esqueci minha senha**; consulte a [FAQ de acesso](../support/FAQ_LOGIN.md#esqueci-minha-senha).
+Não compartilhe a senha. Se esquecer, use **Esqueci minha senha** na tela de Login e siga a [FAQ de acesso](../support/FAQ_LOGIN.md#esqueci-minha-senha). A solicitação responde de forma neutra; SMTP e URLs de Auth de produção ainda não foram homologados.
 
 ## Como criar a primeira fazenda
 

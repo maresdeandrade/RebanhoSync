@@ -1,14 +1,15 @@
 # Guia do Usuário — índice
 
-Atualizado em: 2026-11-21
+Atualizado em: 2026-12-01
 
-Use este índice para encontrar uma tarefa ou resolver uma dúvida. Os cinco capítulos do Bloco 1 descrevem a versão validada localmente, **ainda pendente de integração e publicação**. Os demais módulos mantêm seus limites anteriores. O [estado do projeto](../context/PROJECT_STATUS.md#estado-atual) informa a disponibilização comprovada.
+Use este índice para encontrar uma tarefa ou resolver uma dúvida. Os capítulos de identidade, equipe e recuperação descrevem o candidato validado localmente, **ainda pendente de integração e publicação**. Essa validação não homologa SMTP nem URLs de Auth de produção. Os demais módulos mantêm seus limites anteriores. O [estado do projeto](../context/PROJECT_STATUS.md#estado-atual) informa a disponibilização comprovada.
 
 ## Comece por aqui
 
 | Quero… | Orientação |
 |---|---|
 | Criar conta, entrar e iniciar a primeira propriedade | [Primeiro acesso e primeira fazenda](./screens/PRIMEIRO_ACESSO.md) |
+| Recuperar uma senha esquecida | [FAQ de acesso](./support/FAQ_LOGIN.md#esqueci-minha-senha) |
 | Identificar, criar, alternar ou editar uma fazenda | [Fazendas e contexto das operações](./screens/FAZENDAS.md) |
 | Convidar pessoas, aceitar convite ou ajustar papel | [Equipe e convites](./screens/EQUIPE_CONVITES.md) |
 | Atualizar nome/telefone, tema e notificações | [Perfil pessoal e preferências](./screens/PERFIL_PREFERENCIAS.md) |
@@ -58,4 +59,4 @@ Procure suporte quando não conseguir entrar, a fazenda esperada não aparecer, 
 
 ## O que ainda não é prometido
 
-Recuperação de senha pela tela de Login, proteção geral de rascunhos, reação imediata do tema Sistema e novas melhorias de UX permanecem limitações ou candidatas. Não foram aprovados novos canais, campos obrigatórios ou equivalência entre modo Completo e ciclo produtivo completo. Avatar e aparelhos físicos não foram certificados no Bloco 1. Veja os limites de cada capítulo.
+SMTP e URLs de Auth de produção para recuperação de senha ainda não foram homologados. Proteção geral de rascunhos, reação imediata do tema Sistema e novas melhorias de UX permanecem limitações ou candidatas. Não foram aprovados novos canais, campos obrigatórios ou equivalência entre modo Completo e ciclo produtivo completo. Avatar e aparelhos físicos não foram certificados no Bloco 1. Veja os limites de cada capítulo.

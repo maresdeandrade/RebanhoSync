@@ -24,6 +24,7 @@ interface RemoveMemberDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   fazendaId: string;
+  canRemove: boolean;
   onSuccess: () => void;
 }
 
@@ -32,6 +33,7 @@ export const RemoveMemberDialog = ({
   open,
   onOpenChange,
   fazendaId,
+  canRemove,
   onSuccess,
 }: RemoveMemberDialogProps) => {
   const [isLoading, setIsLoading] = useState(false);
@@ -39,6 +41,15 @@ export const RemoveMemberDialog = ({
 
   const handleRemove = async () => {
     if (!member) return;
+    if (!canRemove) {
+      toast({
+        title: "Ação indisponível",
+        description: "Seu papel atual não permite revogar o acesso deste integrante.",
+        variant: "destructive",
+      });
+      onOpenChange(false);
+      return;
+    }
 
     setIsLoading(true);
     try {
@@ -50,7 +61,7 @@ export const RemoveMemberDialog = ({
       if (error) throw error;
 
       toast({
-        title: "Membro removido",
+        title: "Acesso revogado",
         description: `${member.display_name} perdeu acesso a esta fazenda.`,
       });
 
@@ -58,8 +69,8 @@ export const RemoveMemberDialog = ({
       onOpenChange(false);
     } catch (error: unknown) {
       toast({
-        title: "Erro ao remover membro",
-        description: authOperationError(error, "Não foi possível remover o membro."),
+        title: "Erro ao revogar acesso",
+        description: authOperationError(error, "Não foi possível revogar o acesso do membro."),
         variant: "destructive",
       });
     } finally {
@@ -72,7 +83,7 @@ export const RemoveMemberDialog = ({
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>
-            Remover acesso de {member?.display_name}?
+            Revogar acesso de {member?.display_name}?
           </AlertDialogTitle>
           <AlertDialogDescription>
             Encerra o acesso deste membro a fazenda atual.
@@ -85,7 +96,7 @@ export const RemoveMemberDialog = ({
             disabled={isLoading}
             className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
           >
-            {isLoading ? "Removendo..." : "Confirmar remocao"}
+            {isLoading ? "Revogando..." : "Confirmar revogacao"}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

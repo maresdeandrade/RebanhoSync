@@ -47,6 +47,8 @@ const Reconciliacao = lazy(() => import("./pages/Reconciliacao"));
 const NotFound = lazy(() => import("./pages/NotFound"));
 const Index = lazy(() => import("./pages/Index"));
 const Login = lazy(() => import("./pages/Login"));
+const ForgotPassword = lazy(() => import("./pages/ForgotPassword"));
+const ResetPassword = lazy(() => import("./pages/ResetPassword"));
 const SignUp = lazy(() => import("./pages/SignUp"));
 const SelectFazenda = lazy(() => import("./pages/SelectFazenda"));
 const CriarFazenda = lazy(() => import("./pages/CriarFazenda"));
@@ -69,6 +71,8 @@ const AppContent = () => (
         <Route path="/" element={<Index />} />
         <Route path="/login" element={<Login />} />
         <Route path="/signup" element={<SignUp />} />
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/reset-password" element={<ResetPassword />} />
 
         <Route path="/invites/:token" element={<AcceptInvite />} />
 
