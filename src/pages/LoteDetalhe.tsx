@@ -52,6 +52,7 @@ import { Input } from "@/components/ui/input";
 import { calculateLoteMetrics } from "@/features/occupancy/cockpitManejoAdapter";
 import { CockpitCard } from "@/features/occupancy/CockpitCard";
 import { TimelineFactual } from "@/components/timeline/TimelineFactual";
+import { selectHistoricalLotOccupancy } from "@/lib/occupancy/historicalLotOccupancy";
 import { useAuth } from "@/hooks/useAuth";
 import { readLoteInActiveFarm } from "@/pages/detailFarmIsolation";
 import { useLoteWithdrawal } from "@/lib/sanitario/hooks/useWithdrawal";
@@ -212,7 +213,9 @@ export default function LoteDetalhe() {
         : [],
     [lote?.id, activeFarmId],
   ) ?? EMPTY_ARRAY;
-  const referenceDate = useMemo(() => new Date().toISOString(), []);
+  // Atualiza o relógio quando as fontes mudam, sem recalcular a ocupação a cada tecla.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const referenceDate = useMemo(() => new Date().toISOString(), [activeFarmId, animais, events, pesagens, eccs, movimentacoes]);
   const {
     allAnimalPeriods,
     qualifiedLotDurationById,
@@ -250,14 +253,31 @@ export default function LoteDetalhe() {
   // Unified Timeline selector
   const timelineItems = useMemo(() => {
     if (!lote || !events || !animais) return [];
-    const activeAnimalIds = new Set(animais.filter(a => a.status === "ativo").map(a => a.id));
     const animalMap = new Map(animais.map(a => [a.id, a.identificacao]));
+    const occupancyByAnimal = new Map(
+      [...new Set(events.map((event) => event.animal_id).filter((animalId): animalId is string => Boolean(animalId)))].map((animalId) => [
+        animalId,
+        selectHistoricalLotOccupancy({ animalId, fazendaId: lote.fazenda_id, referenceDate, events, movementDetails: movimentacoes }),
+      ]),
+    );
 
     const loteEvents = events.filter(e => {
       if (e.deleted_at) return false;
       const isLoteTarget = e.lote_id === lote.id;
-      const isAnimalTarget = e.animal_id && activeAnimalIds.has(e.animal_id);
-      return isLoteTarget || isAnimalTarget;
+      const isMovementTarget = e.dominio === "movimentacao" && movimentacoes.some((movement) =>
+        movement.evento_id === e.id && movement.fazenda_id === lote.fazenda_id && !movement.deleted_at &&
+        (movement.from_lote_id === lote.id || movement.to_lote_id === lote.id),
+      );
+      const occurredAt = Date.parse(e.occurred_at);
+      const occupancy = e.animal_id ? occupancyByAnimal.get(e.animal_id) : undefined;
+      const isAnimalTarget = occupancy && occupancy.status !== "CONFLICT" && Number.isFinite(occurredAt) && occurredAt <= Date.parse(referenceDate)
+        && occupancy.intervals.some((period) => {
+          const entry = period.enteredAt ? Date.parse(period.enteredAt) : NaN;
+          const exit = period.leftAt ? Date.parse(period.leftAt) : null;
+          return period.loteId === lote.id && period.startBoundary === "KNOWN" && period.endBoundary !== "RIGHT_BOUND_UNKNOWN"
+            && Number.isFinite(entry) && occurredAt >= entry && (exit === null || (Number.isFinite(exit) && occurredAt < exit));
+        });
+      return isLoteTarget || isMovementTarget || isAnimalTarget;
     });
 
     return loteEvents.map(e => {
@@ -306,7 +326,7 @@ export default function LoteDetalhe() {
         detalhe: detail,
       };
     });
-  }, [lote, events, pesagens, eccs, comerciais, animais]);
+  }, [lote, events, pesagens, eccs, comerciais, animais, movimentacoes, referenceDate]);
 
   // Histórico factual canônico de permanência no lote
   const loteAnimalPeriods = useMemo(() => {
@@ -674,7 +694,7 @@ export default function LoteDetalhe() {
                     </p>
                   )}
                   <p>
-                    <span className="font-semibold text-foreground/75">UAs Totais:</span> {loteMetrics.uaTotal.toFixed(2)} UA
+                    <span className="font-semibold text-foreground/75">UAs Totais:</span> {loteMetrics.uaTotal === null ? "Indisponível" : `${loteMetrics.uaTotal.toFixed(2)} UA${loteMetrics.lotacaoStatus.status === "partial" ? " (parcial)" : ""}`}
                   </p>
                   <p className="text-[10px] text-muted-foreground">
                     Fonte do peso: {loteMetrics.lotacaoStatus.source}

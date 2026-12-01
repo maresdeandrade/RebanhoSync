@@ -17,6 +17,7 @@ export const validateMovimentacaoInput = (
   // Para movimentacao lote→pasto, fromLoteId === toLoteId é esperado (movementKind="lote_pasto").
   if (
     input.movementKind !== "lote_pasto" &&
+    !(input.corrigeEventoId && !input.animalId && input.loteId === input.fromLoteId) &&
     input.fromLoteId &&
     input.toLoteId &&
     input.fromLoteId === input.toLoteId

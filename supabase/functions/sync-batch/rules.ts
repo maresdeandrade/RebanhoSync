@@ -8,6 +8,10 @@ export interface Operation {
 
 const REVISION_PROTECTED_STATE_TABLES = new Set(["animais"]);
 
+export function isUnappliedLotUpdate(op: Operation, data: unknown): boolean {
+  return op.table === "lotes" && op.action === "UPDATE" && Array.isArray(data) && data.length === 0;
+}
+
 export function isGenericAnimalMovementEvent(op: Operation): boolean {
   if (op.table !== "eventos" || op.action !== "INSERT") return false;
   const record = op.record;

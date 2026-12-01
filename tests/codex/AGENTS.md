@@ -20,13 +20,14 @@ Estas regras complementam o `AGENTS.md` da raiz somente para os ensaios C02.
   completos, incluindo falha, timeout, cancelamento, concorrência e preservação
   de recursos externos. Não ampliar os modos cobertos sem revisar seu contrato.
 - Preservar o diretório de diagnóstico indicado pelo launcher (`run.json`, CID
-  e logs sanitizados). Após SIGKILL/crash/daemon indisponível, revalidar ID,
-  ownership e dependências antes de qualquer recuperação manual autorizada.
+  e logs sanitizados). A recuperação local do launcher usa registro de execução
+  e lock conforme `.agents/rules/rtk.md`; casos indeterminados permanecem
+  registrados para reconciliações posteriores.
 - Não criar limpeza automática por prefixo, wildcard ou idade. O ledger não
   autoriza remover recursos de outra execução, processo, teste ou agente.
-- `creation_indeterminate` não comprova ausência do container. Sem CID confirmado,
-  preservar UUID/nome do ledger e verificar a label `com.rebanhosync.c02.run`
-  antes de uma recuperação manual autorizada; nunca remover apenas pelo nome.
+- `creation_indeterminate` não comprova ausência do container. A reconciliação
+  verifica o registro próprio e a label `com.rebanhosync.c02.run`; nunca adota
+  recursos apenas pelo nome ou descarta registros incertos por idade.
 - O callback `run()` do helper deve cooperar com cancelamento. A CLI transmite
   o AbortSignal ao subprocesso; o helper não interrompe por conta própria um
   callback que fica pendurado ou que aborta o sinal e retorna sucesso.

@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 
 import { db } from "@/lib/offline/db";
 import { useLotes } from "@/hooks/useLotes";
+import { useAuth } from "@/hooks/useAuth";
 import { createGesture } from "@/lib/offline/ops";
 import { buildEventGesture } from "@/lib/events/buildEventGesture";
 import { EventValidationError } from "@/lib/events/validators";
@@ -51,6 +52,9 @@ export function MoverAnimalLote({
   onOpenChange,
   onSuccess,
 }: MoverAnimalLoteProps) {
+  const { activeFarmId } = useAuth();
+  const activeFarmRef = useRef(activeFarmId);
+  activeFarmRef.current = activeFarmId;
   const [novoLoteId, setNovoLoteId] = useState<string>("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -91,12 +95,21 @@ export function MoverAnimalLote({
         observacoes: "Movimentacao de lote",
       });
 
-      await createGesture(animal.fazenda_id, ops);
+      await createGesture(animal.fazenda_id, ops, {
+        enforceOperationalMovementEligibility: true,
+        validateContext: () => {
+          if (activeFarmRef.current !== animal.fazenda_id) throw new Error("MOVEMENT_FARM_CHANGED");
+        },
+      });
       showSuccess(`Movimentação de ${animal.identificacao} registrada localmente; aguardando confirmação do servidor.`);
       setNovoLoteId("");
       onSuccess();
       onOpenChange(false);
     } catch (error: unknown) {
+      if (error instanceof Error && ["MOVEMENT_OPERATIONAL_ELIGIBILITY_CHANGED", "MOVEMENT_LOCAL_SNAPSHOT_CHANGED_RESUBMIT", "MOVEMENT_FARM_CHANGED"].includes(error.message)) {
+        showError("A elegibilidade mudou. Revise a seleção e tente novamente.");
+        return;
+      }
       if (error instanceof EventValidationError) {
         showError(
           error.issues[0]?.message ?? "Dados invalidos para movimentacao.",

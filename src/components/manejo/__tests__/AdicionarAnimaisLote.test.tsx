@@ -7,6 +7,8 @@ import userEvent from "@testing-library/user-event";
 vi.mock("@/lib/offline/ops", () => ({
   createGesture: vi.fn(async () => "tx-bulk-lote"),
 }));
+const auth = vi.hoisted(() => ({ farm: "10000000-0000-4000-8000-000000000001" }));
+vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ activeFarmId: auth.farm }) }));
 
 vi.mock("@/lib/sanitario/compliance/regulatoryReadModel", () => ({
   loadRegulatorySurfaceSource: vi.fn(async () => null),
@@ -22,7 +24,7 @@ vi.mock("@/utils/toast", () => ({
 
 import { db } from "@/lib/offline/db";
 import { createGesture } from "@/lib/offline/ops";
-import type { Animal, OperationInput, SanitarioCaso } from "@/lib/offline/types";
+import type { Animal, Lote, OperationInput, SanitarioCaso } from "@/lib/offline/types";
 import { showError, showSuccess } from "@/utils/toast";
 import { AdicionarAnimaisLote } from "../AdicionarAnimaisLote";
 
@@ -94,14 +96,104 @@ function expectMovementComposition(ops: OperationInput[], count: number) {
 describe("AdicionarAnimaisLote bulk feedback", () => {
   beforeEach(async () => {
     vi.clearAllMocks();
+    auth.farm = farmId;
     await db.state_animais.clear();
     await db.state_sanitario_casos.clear();
+    await db.state_lotes.put({ ...lote, status: "ativo", deleted_at: null } as Lote);
   });
 
   afterEach(async () => {
     cleanup();
     await db.state_animais.clear();
     await db.state_sanitario_casos.clear();
+    await db.state_lotes.delete(targetLotId);
+  });
+
+  it("exclui da seleção animais mortos, vendidos e retirados", async () => {
+    const statuses = ["morto", "vendido", "retirado"] as const;
+    await db.state_animais.bulkPut(statuses.map((status, index) => ({
+      ...buildAnimal(index + 1), status,
+    })));
+    await db.state_animais.put(buildAnimal(4));
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    expect(await screen.findByText("BOV-04")).toBeTruthy();
+    expect(screen.queryByText("BOV-01")).toBeNull();
+    expect(screen.queryByText("BOV-02")).toBeNull();
+    expect(screen.queryByText("BOV-03")).toBeNull();
+    expect(createGesture).not.toHaveBeenCalled();
+  });
+
+  it("revalida status atualizado após seleção e informa os ignorados", async () => {
+    await seedAnimals(3);
+    const user = userEvent.setup();
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    await selectAllVisibleAnimals(user);
+    await act(async () => { await db.state_animais.update("animal-2", { status: "morto" }); });
+    await user.click(screen.getByRole("button", { name: "Adicionar 3" }));
+    await waitFor(() => expect(createGesture).toHaveBeenCalledTimes(1));
+    expectMovementComposition(capturedOperations(), 2);
+    expect(capturedOperations().map(op => op.record.subject_id)).not.toContain("animal-2");
+    expect(showSuccess).toHaveBeenCalledWith(expect.stringContaining("1 animal(is) não elegível(is)"));
+  });
+
+  it("não envia se o destino tornou-se inativo após a seleção", async () => {
+    await seedAnimals(1);
+    const user = userEvent.setup();
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    await selectAllVisibleAnimals(user);
+    await act(async () => { await db.state_lotes.update(targetLotId, { status: "inativo" }); });
+    await user.click(screen.getByRole("button", { name: "Adicionar 1" }));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("Lote de destino indisponível ou inativo."));
+    expect(createGesture).not.toHaveBeenCalled();
+  });
+
+  it("exclui animais de outra fazenda e não envia após troca de fazenda", async () => {
+    await seedAnimals(1);
+    await db.state_animais.put({ ...buildAnimal(2), fazenda_id: "outra-fazenda" });
+    const user = userEvent.setup();
+    const view = () => <AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />;
+    const { rerender } = render(view());
+    await screen.findByText("BOV-01");
+    expect(screen.queryByText("BOV-02")).toBeNull();
+    await selectAllVisibleAnimals(user);
+    auth.farm = "outra-fazenda";
+    rerender(view());
+    await user.click(screen.getByRole("button", { name: "Adicionar 1" }));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("Lote de destino indisponível ou inativo."));
+    expect(createGesture).not.toHaveBeenCalled();
+  });
+
+  it("rejeita destino de outra fazenda mesmo que esteja ativo", async () => {
+    await seedAnimals(1);
+    const user = userEvent.setup();
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    await selectAllVisibleAnimals(user);
+    await act(async () => { await db.state_lotes.update(targetLotId, { fazenda_id: "outra-fazenda" }); });
+    await user.click(screen.getByRole("button", { name: "Adicionar 1" }));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("Lote de destino indisponível ou inativo."));
+    expect(createGesture).not.toHaveBeenCalled();
+  });
+
+  it("rejeita destino excluído após a seleção", async () => {
+    await seedAnimals(1);
+    const user = userEvent.setup();
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    await selectAllVisibleAnimals(user);
+    await act(async () => { await db.state_lotes.update(targetLotId, { deleted_at: "2026-01-01T00:00:00Z" }); });
+    await user.click(screen.getByRole("button", { name: "Adicionar 1" }));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("Lote de destino indisponível ou inativo."));
+    expect(createGesture).not.toHaveBeenCalled();
+  });
+
+  it("orienta nova tentativa quando o snapshot muda antes da gravação", async () => {
+    await seedAnimals(1);
+    vi.mocked(createGesture).mockRejectedValueOnce(new Error("MOVEMENT_LOCAL_SNAPSHOT_CHANGED_RESUBMIT"));
+    const user = userEvent.setup();
+    render(<AdicionarAnimaisLote lote={lote} open onOpenChange={vi.fn()} onSuccess={vi.fn()} />);
+    await selectAllVisibleAnimals(user);
+    await user.click(screen.getByRole("button", { name: "Adicionar 1" }));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("A elegibilidade mudou. Revise a seleção e tente novamente."));
+    expect(showSuccess).not.toHaveBeenCalled();
   });
 
   it("reports all 10 animals when every selected animal remains eligible", async () => {
@@ -171,7 +263,7 @@ describe("AdicionarAnimaisLote bulk feedback", () => {
     expect(processedIds).not.toContain("animal-9");
     expect(processedIds).not.toContain("animal-10");
     expect(showSuccess).toHaveBeenCalledWith(
-      "Movimentação de 8 animal(is) para Lote Destino registrada localmente; aguardando confirmação do servidor.",
+      "Movimentação de 8 animal(is) para Lote Destino registrada localmente; aguardando confirmação do servidor. 2 animal(is) não elegível(is) não foram incluídos.",
     );
   });
 

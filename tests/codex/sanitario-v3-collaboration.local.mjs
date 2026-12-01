@@ -5,15 +5,50 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { finishV3Sql, requireLocalImages } from "./helpers/v3-http-cleanup.mjs";
+import { beginV3Run, localContext, recoverV3Runs } from "./helpers/v3-run-registry.mjs";
+test("Agenda V3 collaboration on isolated PostgreSQL", async (t) => {
+const run = randomUUID();
+const bootstrap = process.env.V3_BOOTSTRAP === "1";
+const originalContext = process.env.DOCKER_CONTEXT, originalHost = process.env.DOCKER_HOST;
+let runOwner, local, failure;
+const docker = (args, options = {}) => {
+  const dependent = args[0] === "run" || args[0] === "exec";
+  if (runOwner && args[0] === "run") runOwner.uncertain(true);
+  if (runOwner && dependent) runOwner.dependency(1);
+  let result;
+  try { result = execFileSync("docker", local ? ["--host", local.endpoint, ...args] : args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: args[0] === "exec" ? undefined : 30000, ...options }).trim(); }
+  catch (error) {
+    if (runOwner && dependent && Number.isInteger(error.status) && !error.signal) runOwner.dependency(-1);
+    throw error;
+  }
+  if (runOwner && dependent) runOwner.dependency(-1);
+  if (runOwner && args[0] === "run") runOwner.uncertain(false);
+  return result;
+};
+try {
+if (bootstrap) {
+  delete process.env.DOCKER_CONTEXT; delete process.env.DOCKER_HOST;
+  local = localContext(docker);
+  process.env.DOCKER_HOST = local.endpoint;
+  const recovered = await recoverV3Runs(docker, local.fingerprint);
+  if (recovered.length) console.log("V3 recovery:", JSON.stringify(recovered));
+  runOwner = await beginV3Run(run, "sql", local.fingerprint);
+}
 let container =
   process.env.V3_FUNCTIONAL_CONTAINER ?? "rebanhosync-v3-functional-20261102";
 assert(/^rebanhosync-v3-functional-[a-z0-9-]+$/.test(container));
 const database = "postgres";
 if (process.env.V3_BOOTSTRAP === "1") {
   // New task-owned cluster only; never reset, migrate or stop an existing one.
-  container = `rebanhosync-v3-functional-${Date.now()}`;
-  execFileSync("docker", [
+  requireLocalImages(docker, ["public.ecr.aws/supabase/postgres:17.6.1.167"]);
+  container = `rebanhosync-v3-functional-${run}`;
+  docker([
     "run",
+    "--pull=never",
+    "--restart=no",
+    "--label",
+    `rebanhosync.v3.sql.run=${run}`,
     "--name",
     container,
     "--network",
@@ -28,11 +63,7 @@ if (process.env.V3_BOOTSTRAP === "1") {
   let ready = false;
   for (let i = 0; i < 100; i++) {
     try {
-      execFileSync(
-        "docker",
-        ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"],
-        { stdio: "pipe" },
-      );
+      docker(["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], { stdio: "pipe" });
       ready = true;
       break;
     } catch {
@@ -42,7 +73,7 @@ if (process.env.V3_BOOTSTRAP === "1") {
   assert(ready, "New task-owned PostgreSQL did not initialize");
 }
 const inspect = JSON.parse(
-  execFileSync("docker", ["inspect", container], { encoding: "utf8" }),
+  docker(["inspect", container]),
 )[0];
 assert.equal(
   inspect.Config.Labels["rebanhosync.task"],
@@ -52,8 +83,7 @@ assert.equal(inspect.HostConfig.NetworkMode, "none");
 assert.equal(Object.keys(inspect.HostConfig.PortBindings ?? {}).length, 0);
 if (process.env.V3_BOOTSTRAP === "1") {
   const apply = (input) =>
-    execFileSync(
-      "docker",
+    docker(
       [
         "exec",
         "-i",
@@ -107,6 +137,7 @@ if (process.env.V3_BOOTSTRAP === "1") {
 }
 const sql = async (text) =>
   new Promise((resolve, reject) => {
+    if (runOwner) runOwner.dependency(1);
     const child = spawn("docker", [
       "exec",
       "-i",
@@ -124,14 +155,19 @@ const sql = async (text) =>
       err = "";
     child.stdout.on("data", (x) => (out += x));
     child.stderr.on("data", (x) => (err += x));
-    child.on("error", reject);
-    child.on("exit", (code) =>
-      code ? reject(Error(err)) : resolve(out.trim()),
-    );
+    let settled = false;
+    const finish = (error, code, signal) => {
+      if (settled) return;
+      settled = true;
+      try { if (runOwner && ((Number.isInteger(code) && !signal) || error?.code === 'ENOENT')) runOwner.dependency(-1); }
+      catch (dependencyError) { reject(dependencyError); return; }
+      error ? reject(error) : signal || code === null ? reject(Error('DOCKER_EXEC_INTERRUPTED')) : code ? reject(Error(err)) : resolve(out.trim());
+    };
+    child.on("error", error => finish(error));
+    child.on("close", (code, signal) => finish(null, code, signal));
     child.stdin.end(text);
   });
 const quote = (value) => `'${String(value).replaceAll("'", "''")}'`;
-test("Agenda V3 collaboration on isolated PostgreSQL", async (t) => {
   const farm = randomUUID(),
     other = randomUUID(),
     owner = randomUUID(),
@@ -1130,4 +1166,20 @@ test("Agenda V3 collaboration on isolated PostgreSQL", async (t) => {
       assert((await admit(m("prepare_close"))).barrier_id);
     },
   );
+} catch (error) { failure = error; }
+finally {
+  let cleaned = false;
+  try {
+    if (runOwner) {
+      if (runOwner.record.dependents > 0) throw failure ? new AggregateError([failure, Error('V3_DEPENDENT_INDETERMINATE_PRESERVED')], 'V3_EXECUTION_AND_CLEANUP_FAILED') : Error('V3_DEPENDENT_INDETERMINATE_PRESERVED');
+      finishV3Sql(docker, run, failure); cleaned = true;
+    }
+    else if (failure) throw failure;
+  } catch (error) { if (error === failure && runOwner) cleaned = true; throw error; }
+  finally {
+    if (runOwner) await runOwner.finish(cleaned && !runOwner.record.uncertain);
+    if (originalContext === undefined) delete process.env.DOCKER_CONTEXT; else process.env.DOCKER_CONTEXT = originalContext;
+    if (originalHost === undefined) delete process.env.DOCKER_HOST; else process.env.DOCKER_HOST = originalHost;
+  }
+}
 });

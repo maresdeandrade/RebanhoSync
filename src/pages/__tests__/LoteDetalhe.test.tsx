@@ -1,7 +1,7 @@
 /** @vitest-environment jsdom */
 import "@testing-library/jest-dom";
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { useLiveQuery } from "dexie-react-hooks";
 
@@ -121,6 +121,7 @@ function buildB19Catalog(): SanitaryProtocolCatalogReadModelV2 {
 describe("LoteDetalhe page", () => {
   const mockedUseLiveQuery = vi.mocked(useLiveQuery);
   const mockedUseAuth = vi.mocked(useAuth);
+  afterEach(() => { vi.useRealTimers(); });
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -131,6 +132,96 @@ describe("LoteDetalhe page", () => {
       activeFarmId: "farm-1",
       role: "owner",
     } as unknown as ReturnType<typeof useAuth>);
+  });
+
+  it("não atribui ao lote evento anterior à entrada do animal", () => {
+    const lote = { id: "lote-1", fazenda_id: "farm-1", nome: "Recria", status: "ativo", payload: {} };
+    const animal = { id: "animal-1", fazenda_id: "farm-1", identificacao: "BR-1", status: "ativo", sexo: "F", lote_id: "lote-1", payload: {} };
+    const events = [
+      { id: "antes", fazenda_id: "farm-1", dominio: "sanitario", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-01T12:00:00.000Z", observacoes: "Manejo anterior à entrada" },
+      { id: "durante", fazenda_id: "farm-1", dominio: "sanitario", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-11T12:00:00.000Z", observacoes: "Manejo durante a permanência" },
+      { id: "depois", fazenda_id: "farm-1", dominio: "sanitario", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-16T12:00:00.000Z", observacoes: "Manejo posterior à saída" },
+      { id: "direto", fazenda_id: "farm-1", dominio: "sanitario", animal_id: null, lote_id: "lote-1", occurred_at: "2026-04-01T12:00:00.000Z", observacoes: "Manejo registrado para o lote" },
+      { id: "entrada", fazenda_id: "farm-1", dominio: "movimentacao", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-10T12:00:00.000Z", payload: {} },
+      { id: "saida", fazenda_id: "farm-1", dominio: "movimentacao", animal_id: "animal-1", lote_id: "lote-1", occurred_at: "2026-04-15T12:00:00.000Z", payload: {} },
+    ];
+    const movements = [
+      { evento_id: "entrada", fazenda_id: "farm-1", from_lote_id: null, to_lote_id: "lote-1", payload: {} },
+      { evento_id: "saida", fazenda_id: "farm-1", from_lote_id: "lote-1", to_lote_id: "lote-2", payload: {} },
+    ];
+    mockedUseLiveQuery.mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      if (source.includes("readLoteInActiveFarm")) return lote;
+      if (source.includes("db.state_animais.where") && source.includes("lote_id")) return [animal];
+      if (source.includes("db.event_eventos.where")) return events;
+      if (source.includes("db.event_eventos_movimentacao.where")) return movements;
+      if (source.includes("readLocalSanitaryProtocolCatalogV2")) return emptyCatalog;
+      if (source.includes("loadRegulatorySurfaceSource")) return null;
+      return [];
+    }) as typeof useLiveQuery);
+    render(<MemoryRouter initialEntries={["/lotes/lote-1"]}>
+      <Routes><Route path="/lotes/:id" element={<LoteDetalhe />} /></Routes>
+    </MemoryRouter>);
+    expect(screen.queryByText("Manejo anterior à entrada")).not.toBeInTheDocument();
+    expect(screen.queryByText("Manejo posterior à saída")).not.toBeInTheDocument();
+    expect(screen.getByText("Manejo durante a permanência")).toBeInTheDocument();
+    expect(screen.getByText("Manejo registrado para o lote")).toBeInTheDocument();
+  });
+
+  it("mantém evento de entrada explicitamente destinado ao lote mesmo com ocupação em conflito", () => {
+    const lote = { id: "lote-1", fazenda_id: "farm-1", nome: "Recria", status: "ativo", payload: {} };
+    const animal = { id: "animal-1", fazenda_id: "farm-1", identificacao: "BR-1", status: "ativo", sexo: "F", lote_id: "lote-1", payload: {} };
+    const events = [
+      { id: "entrada-a", fazenda_id: "farm-1", dominio: "movimentacao", animal_id: "animal-1", lote_id: "lote-origem", occurred_at: "2026-04-10T12:00:00.000Z", observacoes: "Entrada factual no lote", payload: {} },
+      { id: "entrada-b", fazenda_id: "farm-1", dominio: "movimentacao", animal_id: "animal-1", lote_id: "lote-origem", occurred_at: "2026-04-10T12:00:00.000Z", payload: {} },
+    ];
+    const movements = [
+      { evento_id: "entrada-a", fazenda_id: "farm-1", from_lote_id: "lote-origem", to_lote_id: "lote-1", payload: {} },
+      { evento_id: "entrada-b", fazenda_id: "farm-1", from_lote_id: "lote-origem", to_lote_id: "lote-2", payload: {} },
+    ];
+    mockedUseLiveQuery.mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      if (source.includes("readLoteInActiveFarm")) return lote;
+      if (source.includes("db.state_animais.where") && source.includes("lote_id")) return [animal];
+      if (source.includes("db.event_eventos.where")) return events;
+      if (source.includes("db.event_eventos_movimentacao.where")) return movements;
+      if (source.includes("readLocalSanitaryProtocolCatalogV2")) return emptyCatalog;
+      if (source.includes("loadRegulatorySurfaceSource")) return null;
+      return [];
+    }) as typeof useLiveQuery);
+    render(<MemoryRouter initialEntries={["/lotes/lote-1"]}>
+      <Routes><Route path="/lotes/:id" element={<LoteDetalhe />} /></Routes>
+    </MemoryRouter>);
+    expect(screen.getByText("Entrada factual no lote")).toBeInTheDocument();
+  });
+
+  it("inclui evento novo após montagem sem tratar evento futuro como ocorrido", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-04-10T12:00:00.000Z"));
+    const lote = { id: "lote-1", fazenda_id: "farm-1", nome: "Recria", status: "ativo", payload: {} };
+    const animal = { id: "animal-1", fazenda_id: "farm-1", identificacao: "BR-1", status: "ativo", sexo: "F", lote_id: "lote-1", payload: {} };
+    let events = [{ id: "entrada", fazenda_id: "farm-1", dominio: "movimentacao", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-10T12:00:00.000Z", payload: {}, observacoes: "entrada" }];
+    const movements = [{ evento_id: "entrada", fazenda_id: "farm-1", from_lote_id: null, to_lote_id: "lote-1", payload: {} }];
+    mockedUseLiveQuery.mockImplementation(((query) => {
+      const source = typeof query === "function" ? query.toString() : "";
+      if (source.includes("readLoteInActiveFarm")) return lote;
+      if (source.includes("db.state_animais.where") && source.includes("lote_id")) return [animal];
+      if (source.includes("db.event_eventos.where")) return events;
+      if (source.includes("db.event_eventos_movimentacao.where")) return movements;
+      if (source.includes("readLocalSanitaryProtocolCatalogV2")) return emptyCatalog;
+      if (source.includes("loadRegulatorySurfaceSource")) return null;
+      return [];
+    }) as typeof useLiveQuery);
+    const view = () => <MemoryRouter initialEntries={["/lotes/lote-1"]}><Routes><Route path="/lotes/:id" element={<LoteDetalhe />} /></Routes></MemoryRouter>;
+    const { rerender } = render(view());
+    vi.setSystemTime(new Date("2026-04-11T12:00:00.000Z"));
+    events = [...events,
+      { id: "novo", fazenda_id: "farm-1", dominio: "sanitario", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-11T11:00:00.000Z", payload: {}, observacoes: "Fato novo" },
+      { id: "futuro", fazenda_id: "farm-1", dominio: "sanitario", animal_id: "animal-1", lote_id: null, occurred_at: "2026-04-12T11:00:00.000Z", payload: {}, observacoes: "Fato futuro" },
+    ];
+    rerender(view());
+    expect(screen.getByText("Fato novo")).toBeInTheDocument();
+    expect(screen.queryByText("Fato futuro")).not.toBeInTheDocument();
   });
 
   it("nao renderiza lote de outra fazenda", () => {

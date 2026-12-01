@@ -909,17 +909,17 @@ describe("sync worker reconciliation drain", () => {
       expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(1);
     });
     // Startup drain drena a primeira obrigacao.
-    expect(await listReconciliationObligations(activeFarm)).toHaveLength(0);
+    await vi.waitFor(async () => expect(await listReconciliationObligations(activeFarm)).toHaveLength(0));
 
     await upsertReconciliationObligations([
       { fazendaId: activeFarm, scope: "factual", tables: ["eventos"] },
     ]);
     window.dispatchEvent(new Event("online"));
     await vi.waitFor(() => {
-      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(2);
+      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(3);
     });
     // Reconnect retoma a obrigacao persistida.
-    expect(await listReconciliationObligations(activeFarm)).toHaveLength(0);
+    await vi.waitFor(async () => expect(await listReconciliationObligations(activeFarm)).toHaveLength(0));
 
     stopSyncWorker();
     expect(removeSpy).toHaveBeenCalledWith("online", expect.any(Function));
@@ -929,14 +929,13 @@ describe("sync worker reconciliation drain", () => {
     ]);
     startSyncWorker();
     await vi.waitFor(() => {
-      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(3);
+      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(4);
     });
     expect(addSpy).toHaveBeenCalledWith("online", expect.any(Function));
     // Startup drain do segundo start drena a obrigacao recriada.
 
     window.dispatchEvent(new Event("online"));
-    await flushMicrotasks();
-    // Sem obrigacao pendente, o wake-up nao executa pull novo.
-    expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(5));
+    // A reconexão atualiza uma vez a projeção corrente mesmo sem escrita local.
   });
 });

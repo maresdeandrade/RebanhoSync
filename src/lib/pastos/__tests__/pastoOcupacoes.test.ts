@@ -13,7 +13,7 @@
  */
 import { TABLE_MAP, getLocalStoreName, getRemoteTableName } from "@/lib/offline/tableMap";
 import type { PastoOcupacao, Lote } from "@/lib/offline/types";
-import { buildPastoOcupacaoOps } from "../pastoOcupacoes";
+import { buildPastoOcupacaoOps, isPastoOcupacaoAberta } from "../pastoOcupacoes";
 
 const FAZENDA_ID = "fazenda-1";
 const LOTE_ID = "lote-1";
@@ -21,6 +21,12 @@ const PASTO_A = "pasto-a";
 const PASTO_B = "pasto-b";
 const EVENT_ID = "event-uuid-1";
 const NOW = "2026-05-08T00:00:00.000Z";
+
+it("considera aberta somente ocupação ativa não excluída e sem saída", () => {
+  expect(isPastoOcupacaoAberta({ status: "aberta", deleted_at: null, saida_em: null } as PastoOcupacao)).toBe(true);
+  expect(isPastoOcupacaoAberta({ status: "cancelada", deleted_at: null, saida_em: null } as PastoOcupacao)).toBe(false);
+  expect(isPastoOcupacaoAberta({ status: "aberta", deleted_at: NOW, saida_em: null } as PastoOcupacao)).toBe(false);
+});
 
 const mockLote: Lote = {
   id: LOTE_ID,

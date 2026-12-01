@@ -128,11 +128,15 @@ Mudanças factuais de movimentação, compra, venda, pesagem, ECC, reprodução 
 
 `state_lotes` representa lote corrente e seus vínculos operacionais. Cadastro e edição usam o writer canônico. Mudanças de ocupação por animais são fatos de movimentação; não devem ser simuladas apenas por edição silenciosa do lote ou do animal.
 
+A edição lê o lote na fazenda ativa. A linha do tempo preserva vínculos explícitos de origem e destino do movimento; a associação indireta de outros eventos ao lote exige intervalo de ocupação conhecido. A listagem e o detalhe usam o mesmo peso final observado a partir de evidências de pesagem e ocupação qualificadas; ausência ou conflito não produz valor numérico.
+
 Exclusão de lote: `NÃO APLICÁVEL` no código atual.
 
 ## 8. Pastos
 
 `state_pastos` representa o cadastro e estado atual do pasto. O vínculo atual lote–pasto pertence ao read model, enquanto a mudança física usa fato de movimentação quando prevista pelo fluxo.
+
+A edição de pasto lê o registro na fazenda ativa e envia atualização parcial dos campos alterados; campos opcionais não editados preservam seus valores, inclusive nulos, e campos opcionais editados podem ser limpos. A avaliação de pastagem é Evento factual com detalhe vinculado ao pasto; não modifica por si só a ocupação nem confirma capacidade estimada.
 
 Exclusão de pasto: `NÃO APLICÁVEL` no código atual.
 
@@ -146,6 +150,16 @@ operações genéricas correspondentes na fila remota. O worker transporta o com
 para `apply_animal_lot_movement_v1`, preserva receipt original e reconcilia resultado efetivo
 por obrigação durável e pull autenticado de animais/eventos/detail. Pending não é sucesso
 de estado; conflito exige pull e nova intenção explícita. `history_only` não move o animal.
+
+Lote→Pasto usa o comando especializado `movement_lot_pasture_v1` na fila canônica:
+a RPC verifica papel, origem e versão, registra Evento e detalhe e altera lote e
+ocupação na mesma transação. Identidades permanecem estáveis em retry e replay;
+conflito de projeção preserva o fato e não muda o estado. O ACK mantém a operação
+em `RECONCILE` até a instalação autoritativa e a conclusão da obrigação na mesma
+transação local. Escritas genéricas incompatíveis são bloqueadas no banco; edição
+cadastral do lote e complementos factuais vinculados mantêm seus próprios contratos.
+
+Na inclusão coletiva operacional, animais e destino são relidos na confirmação. O chamador solicita também verificação de elegibilidade na mesma transação Dexie que grava gesto e projeção: se a elegibilidade mudar, o gesto inteiro é abortado antes da gravação e a seleção deve ser revista. Essa opção não altera o tratamento de comandos históricos ou de fatos já confirmados; o servidor continua responsável por resolver conflitos de estado remoto.
 
 O writer genérico Animal→Lote é bloqueado no `sync-batch` e em INSERTs diretos no banco;
 somente o executor privado da RPC especializada pode gravar esses fatos. Cadastro inicial,

@@ -21,34 +21,45 @@ import { FieldCombobox } from "@/components/ui/field-combobox";
 import { db } from "@/lib/offline/db";
 import { createGesture } from "@/lib/offline/ops";
 import { showError, showSuccess } from "@/utils/toast";
+import { useAuth } from "@/hooks/useAuth";
+import { readLoteInActiveFarm } from "@/pages/detailFarmIsolation";
 
 const NULL_VALUE = "null";
 
 const LoteEditar = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const { activeFarmId } = useAuth();
 
-  const lote = useLiveQuery(
-    () => (id ? db.state_lotes.get(id) : undefined),
-    [id],
+  const loteConsultado = useLiveQuery(
+    () => readLoteInActiveFarm(id, activeFarmId),
+    [id, activeFarmId],
   );
+  const lote = loteConsultado?.id === id && loteConsultado.fazenda_id === activeFarmId ? loteConsultado : null;
   const animaisNoLote = useLiveQuery(
-    () => (id ? db.state_animais.where("lote_id").equals(id).count() : 0),
-    [id],
+    () => (lote && activeFarmId ? db.state_animais.where("[fazenda_id+lote_id]").equals([activeFarmId, lote.id]).count() : 0),
+    [lote?.id, activeFarmId],
   );
   const pastoAtual = useLiveQuery(
-    () => (lote?.pasto_id ? db.state_pastos.get(lote.pasto_id) : null),
-    [lote?.pasto_id],
+    async () => {
+      const pasto = lote?.pasto_id ? await db.state_pastos.get(lote.pasto_id) : null;
+      return pasto?.fazenda_id === activeFarmId ? pasto : null;
+    },
+    [lote?.pasto_id, activeFarmId],
   );
   const touroAtual = useLiveQuery(
-    () => (lote?.touro_id ? db.state_animais.get(lote.touro_id) : null),
-    [lote?.touro_id],
+    async () => {
+      const touro = lote?.touro_id ? await db.state_animais.get(lote.touro_id) : null;
+      return touro?.fazenda_id === activeFarmId ? touro : null;
+    },
+    [lote?.touro_id, activeFarmId],
   );
 
   const [nome, setNome] = useState("");
   const [status, setStatus] = useState<"ativo" | "inativo">("ativo");
   const [touroId, setTouroId] = useState<string>(NULL_VALUE);
-  const [isLoaded, setIsLoaded] = useState(false);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const currentKey = lote ? `${lote.fazenda_id}:${lote.id}` : null;
   const [isSaving, setIsSaving] = useState(false);
 
   // Pastos não são editados aqui — use a ação "Mudar pasto" no detalhe do lote.
@@ -69,17 +80,17 @@ const LoteEditar = () => {
   );
 
   useEffect(() => {
-    if (lote && !isLoaded) {
+    if (lote && loadedKey !== currentKey) {
       setNome(lote.nome ?? "");
       setStatus(lote.status ?? "ativo");
       setTouroId(lote.touro_id ?? NULL_VALUE);
-      setIsLoaded(true);
+      setLoadedKey(currentKey);
     }
-  }, [isLoaded, lote]);
+  }, [currentKey, loadedKey, lote]);
 
   const touroOptions = [
     { value: NULL_VALUE, label: "Nenhum" },
-    ...(touros?.map((t) => ({ value: t.id, label: t.identificacao })) ?? [])
+    ...(touros?.filter((t) => t.fazenda_id === activeFarmId).map((t) => ({ value: t.id, label: t.identificacao })) ?? [])
   ];
 
   const handleSave = async () => {
@@ -116,7 +127,7 @@ const LoteEditar = () => {
     }
   };
 
-  if (!lote || !isLoaded) {
+  if (!lote || loadedKey !== currentKey) {
     return (
       <div className="space-y-5 pb-16">
         <PageIntro
@@ -146,10 +157,10 @@ const LoteEditar = () => {
               {animaisNoLote ?? 0} animal(is)
             </StatusBadge>
             <StatusBadge tone="neutral">
-              {pastoAtual?.nome ?? "Sem pasto"}
+              {pastoAtual?.fazenda_id === activeFarmId && pastoAtual.id === lote.pasto_id ? pastoAtual.nome : "Sem pasto"}
             </StatusBadge>
             <StatusBadge tone="neutral">
-              {touroAtual?.identificacao ?? "Sem reprodutor"}
+              {touroAtual?.fazenda_id === activeFarmId && touroAtual.id === lote.touro_id ? touroAtual.identificacao : "Sem reprodutor"}
             </StatusBadge>
           </>
         }

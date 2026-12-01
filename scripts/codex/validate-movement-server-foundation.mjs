@@ -138,6 +138,15 @@ try {
       "utf8",
     ),
   );
+  if (!(await isolated.query("select to_regprocedure('public.apply_lot_pasture_movement_v1(jsonb)') as fn")).rows[0].fn) {
+    const existingFarm = randomUUID(), existingPasture = randomUUID(), existingLot = randomUUID();
+    await isolated.query("insert into public.fazendas(id,nome) values($1,'Upgrade fixture')", [existingFarm]);
+    await isolated.query("insert into public.pastos(id,fazenda_id,nome) values($1,$2,'Existing pasture')", [existingPasture, existingFarm]);
+    await isolated.query("insert into public.lotes(id,fazenda_id,nome,pasto_id) values($1,$2,'Existing lot',$3)", [existingLot, existingFarm, existingPasture]);
+    await isolated.query(readFileSync("supabase/migrations/20261130005013_j10_lot_pasture_movement.sql", "utf8"));
+    const preserved = await isolated.query("select pasto_id,pasture_movement_version from public.lotes where id=$1", [existingLot]);
+    if (preserved.rows[0]?.pasto_id !== existingPasture || String(preserved.rows[0]?.pasture_movement_version) !== "0") throw new Error("LOT_PASTURE_UPGRADE_LOST_EXISTING_STATE");
+  }
   // Existing commercial concurrency suite requires one real membership; no source data copied.
   const user = randomUUID();
   const farm = randomUUID();

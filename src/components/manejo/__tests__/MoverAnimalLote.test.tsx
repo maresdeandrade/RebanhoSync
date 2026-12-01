@@ -5,6 +5,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.mock("@/lib/offline/ops", () => ({ createGesture: vi.fn(async () => "synthetic-move-tx") }));
+vi.mock("@/hooks/useAuth", () => ({ useAuth: () => ({ activeFarmId: "synthetic-farm" }) }));
 vi.mock("@/hooks/useLotes", () => ({ useLotes: () => [{ id: "target-lot", nome: "Destino" }] }));
 vi.mock("@/utils/toast", () => ({ showSuccess: vi.fn(), showError: vi.fn() }));
 vi.mock("@/lib/sanitario/compliance/regulatoryReadModel", () => ({ loadRegulatorySurfaceSource: async () => null,

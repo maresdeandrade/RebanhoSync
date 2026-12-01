@@ -22,4 +22,8 @@ describe("batch operation routing", () => {
     expect(isLegacyOperation(value as RoutedOperation)).toBe(true);
     expect(isGenericSanitaryInventoryMovement(value as RoutedOperation)).toBe(stock);
   });
+
+  it("não envia declaração parcial de lote-pasto ao caminho genérico", () => {
+    expect(isLegacyOperation({ command: "apply_lot_pasture" } as unknown as RoutedOperation)).toBe(false);
+  });
 });

@@ -14,6 +14,12 @@ vi.mock("@/lib/supabase", () => ({
         eq: () => {
           const query = {
             in: () => query,
+            order: () => ({ range: async (start: number, end: number) => {
+              if (table === "eventos_movimentacao" && backend.beforeDetail) {
+                const hook = backend.beforeDetail; backend.beforeDetail = undefined; await hook();
+              }
+              return { data: (backend.rows[table] ?? []).slice(start, end + 1), error: backend.fail ? { message: "offline" } : null };
+            } }),
             then: async (resolve: (v: unknown) => void) => {
               if (table === "eventos_movimentacao" && backend.beforeDetail) {
                 const hook = backend.beforeDetail;

@@ -7,7 +7,7 @@ vi.mock("@/lib/supabase", () => ({
   supabase: {
     from: vi.fn((table: string) => ({
       select: () => ({
-        eq: async () => ({ data: mocks.rows.get(table) ?? [], error: null }),
+        eq: () => { const data = mocks.rows.get(table) ?? []; return Object.assign(Promise.resolve({ data, error: null }), { order: () => ({ range: async (start: number, end: number) => ({ data: data.slice(start, end + 1), error: null }) }) }); },
       }),
     })),
   },

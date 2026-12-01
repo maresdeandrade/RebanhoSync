@@ -18,6 +18,7 @@ const mocks = vi.hoisted(() => ({
     error: null,
   })),
   pullInitialData: vi.fn(async () => undefined),
+  pullDataForFarm: vi.fn(async () => undefined),
 }));
 
 vi.mock("@/lib/supabase", () => ({
@@ -31,7 +32,7 @@ vi.mock("@/lib/supabase", () => ({
 
 vi.mock("../pull", () => ({
   DEFAULT_REMOTE_TABLES: [],
-  pullDataForFarm: vi.fn(async () => undefined),
+  pullDataForFarm: mocks.pullDataForFarm,
   pullInitialData: mocks.pullInitialData,
   pullSanitarioAgendaV2: vi.fn(async () => undefined),
   pullSanitarioV2CutoverState: vi.fn(async () => undefined),
@@ -49,7 +50,7 @@ vi.mock("@/lib/telemetry/pilotMetrics", () => ({
 import { db } from "../db";
 import { createGesture } from "../ops";
 import { seedLocalOwner } from "./ownershipTestFixture";
-import { processGesture, startSyncWorker, stopSyncWorker } from "../syncWorker";
+import { processGesture, runInitialOfflinePullForActiveFarmOnce, startSyncWorker, stopSyncWorker } from "../syncWorker";
 
 async function flushWorkerStartup() {
   await new Promise((resolve) => setTimeout(resolve, 20));
@@ -88,6 +89,26 @@ describe("F24.3B3 — long offline reconnect", () => {
       db.local_ownership.clear(),
     ]);
   });
+
+  it("reconecta dispositivo sem escrita e atualiza localização e histórico da fazenda ativa", async () => {
+    startSyncWorker();
+    await flushWorkerStartup();
+    mocks.pullDataForFarm.mockClear();
+    window.dispatchEvent(new Event("online"));
+    await vi.waitFor(() => expect(mocks.pullDataForFarm).toHaveBeenCalledWith("farm-long-offline", ["lotes", "pasto_ocupacoes", "eventos", "eventos_movimentacao"], expect.objectContaining({ mode: "merge" })));
+  });
+
+  it("atualiza periodicamente dispositivo que permanece online sem escrita local", async () => {
+    await runInitialOfflinePullForActiveFarmOnce();
+    startSyncWorker();
+    await flushWorkerStartup();
+    mocks.pullDataForFarm.mockClear();
+    const current = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(current + 301_000);
+    try {
+      await vi.waitFor(() => expect(mocks.pullDataForFarm).toHaveBeenCalledWith("farm-long-offline", ["lotes", "pasto_ocupacoes", "eventos", "eventos_movimentacao"], expect.objectContaining({ mode: "merge" })), { timeout: 12_000, interval: 100 });
+    } finally { clock.mockRestore(); }
+  }, 15_000);
 
   it("T6 — online recupera ERROR legado de transporte após startup recovery", async () => {
     startSyncWorker();

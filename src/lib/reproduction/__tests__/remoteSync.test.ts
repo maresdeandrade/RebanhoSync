@@ -179,8 +179,11 @@ function mockRemote(
   }> = [];
   vi.mocked(supabase.from).mockImplementation((table: string) => {
     const filters: Array<{ kind: "eq" | "in" | "gte"; column: string; value: unknown }> = [];
+    let pageRange: [number, number] | null = null;
     const query = {
       select: () => query,
+      order: () => query,
+      range: (start: number, end: number) => { pageRange = [start, end]; return query; },
       eq: (column: string, value: unknown) => {
         filters.push({ kind: "eq", column, value });
         observedFilters.push({ table, kind: "eq", column, value });
@@ -218,6 +221,7 @@ function mockRemote(
             rows = rows.filter((row) => String(row[filter.column]) >= String(filter.value));
           }
         }
+        if (pageRange) rows = rows.slice(pageRange[0], pageRange[1] + 1);
         return Promise.resolve(resolve({ data: rows, error: null }));
       },
     };
