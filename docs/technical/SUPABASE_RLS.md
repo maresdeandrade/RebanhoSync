@@ -1,6 +1,6 @@
 # Supabase RLS — RebanhoSync
 
-Atualizado em: 2026-11-21
+Atualizado em: 2026-12-01
 
 ## Objetivo
 
@@ -102,29 +102,44 @@ Auth e RLS self de INSERT/UPDATE já existentes permitem criar a linha ausente e
 rejeitam escrita por outra identidade. Email e identidade canônica continuam no Auth;
 perfil e metadata editável não comprovam autorização. Não houve mudança no storage.
 
-As migrations J04 e da guarda estão aplicadas somente localmente neste recorte;
-publicação remota e frontend corrigido continuam pendentes de integração autorizada.
+As migrations de autorização J04, a correção de leitura direta e a guarda foram
+validadas em instalação local isolada. Não houve aplicação remota; integração e
+disponibilização continuam pendentes.
 
 ### Convites e administração de membros
 
-A migration `20261120231349_j04_members_invites_authorization.sql` vincula a aceitação
-ao destinatário confirmado em `auth.users`. Email informado no convite é o identificador
-vinculante; telefone adicional é contato. Convite somente por telefone exige número
-correspondente e `phone_confirmed_at`; perfil e `user_metadata` não comprovam identidade.
-O fluxo atual da aplicação não verifica telefone: email confirmado continua disponível
-como alternativa, sem introdução de SMS/OTP nesse contrato.
+As migrations `20261128000000_j04_invite_member_role_authorization_fix.sql` e
+`20261129050100_farm_invites_select_role_rls_fix.sql` estabelecem a matriz de
+autorização vigente para membros e convites:
 
-`accept_invite` mantém retorno `void`; `get_invite_preview` mantém retorno tabular
-(array REST) com `fazenda_id` adicional para selecionar o contexto após o ingresso.
-Replay de convite aceito é uma operação sem efeito para vínculo ativo e nunca restaura
-papel anterior. Convite novo não altera vínculo ativo. Vínculo desligado exige convite
-pendente emitido depois do desligamento; convite antigo não reativa o acesso.
+- Owner pode administrar papéis, membros e convites da própria fazenda. Rebaixar ou
+  remover o último proprietário ativo é rejeitado, inclusive sob concorrência.
+- Manager pode criar e cancelar convites e revogar vínculos somente de cowboy; não
+  pode administrar owner/manager nem conceder outro papel.
+- Cowboy pode consultar a equipe, mas não administrar papéis, vínculos ou convites.
+- Todo integrante ativo pode consultar contatos de colegas da mesma fazenda. As
+  policies de `user_profiles` e a RPC `get_user_emails` limitam a consulta à própria
+  identidade ou a membros ativos de uma fazenda em comum; `get_user_emails` também
+  preserva a exceção explícita de `is_app_admin()` e só pode ser executada por
+  `authenticated`. O acesso de um membro comum é perdido após revogação do vínculo.
 
-As RPCs de aceitação, criação/cancelamento de convite e administração de membros
-serializam suas decisões pela linha da fazenda, revalidando autoridade após o lock.
-Gerente não administra proprietário nem concede esse papel; rebaixamento ou remoção
-do último proprietário é rejeitado, inclusive em operações concorrentes. Escrita direta
-em `user_fazendas` continua indisponível aos clientes. Não há mudança nas policies RLS.
+O `SELECT` direto em `farm_invites` segue a mesma fronteira de fazenda: owner lê todos
+os convites da própria fazenda; manager lê somente os de cowboy; cowboy e usuários
+externos não leem linhas nem tokens. A política não libera leitura em outra fazenda.
+`get_invite_preview` continua sendo uma RPC separada para prévia, sem exigir leitura
+direta da tabela. A escrita direta em `user_fazendas` continua indisponível aos clientes.
+
+`accept_invite` vincula o aceite à identidade confirmada no Supabase Auth: email do
+convite exige email confirmado correspondente; convite somente por telefone exige
+telefone confirmado correspondente. Perfil e `user_metadata` editáveis não comprovam
+identidade. Após serializar a decisão pelo lock da fazenda, a RPC revalida se o emissor
+continua ativo e autorizado para aquele papel. As assinaturas de `accept_invite` e
+`get_invite_preview` permanecem inalteradas; replay de aceite só é no-op para vínculo
+ativo, e convite antigo não restaura vínculo revogado.
+
+`admin_remove_member` encerra o vínculo da fazenda por `deleted_at`; não exclui a
+conta em `auth.users` nem outros vínculos com fazendas. RPCs de criação/cancelamento
+de convite e administração de membros serializam decisões pela linha da fazenda.
 
 Cada tabela tenant-scoped deve avaliar:
 

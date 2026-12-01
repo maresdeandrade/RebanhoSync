@@ -1,8 +1,8 @@
 # Equipe e convites
 
-Atualizado em: 2026-11-21
+Atualizado em: 2026-12-01
 
-**Disponibilidade:** descreve J04 e Bloco 1 validados localmente. A correção ainda depende de integração e publicação para estar disponível no ambiente remoto. Consulte o [estado do projeto](../../context/PROJECT_STATUS.md#estado-atual).
+**Disponibilidade:** este fluxo foi validado no candidato local de identidade e gestão da equipe, ainda sem integração ou publicação remota. Consulte o [estado do projeto](../../context/PROJECT_STATUS.md#estado-atual).
 
 ## Para que serve e onde encontrar
 
@@ -12,11 +12,11 @@ Proprietários e gerentes encontram **Equipe** no menu da aplicação; no celula
 
 | Nome na interface | Papel e limites neste fluxo |
 |---|---|
-| Owner | Proprietário: convida, inclusive novos proprietários, e administra os membros permitidos. O serviço impede remoção ou rebaixamento do último proprietário ativo. |
-| Manager | Gerente: convida e administra colaboradores permitidos. Não pode conceder Owner nem administrar um proprietário. |
-| Cowboy | Operador: consulta a equipe conforme seu vínculo; não administra convites ou papéis. |
+| Owner | Proprietário: convida todos os papéis e administra papéis e vínculos da equipe. Não pode rebaixar nem remover o último proprietário ativo. |
+| Manager | Gerente: cria e cancela convites e revoga vínculos somente de Cowboys. Não administra Owner ou Manager nem concede outro papel. |
+| Cowboy | Operador: consulta a equipe e os contatos de colegas da mesma fazenda; não administra papéis, vínculos ou convites. |
 
-As opções podem ser limitadas pelo papel do alvo, pela própria identidade ou pelo estado do vínculo. A equipe não precisa ter preenchido o perfil complementar para aparecer.
+Todo integrante ativo pode consultar os contatos de colegas ativos da mesma fazenda. Essa visibilidade não se estende a outras fazendas. As opções administrativas também dependem do papel do alvo, da própria identidade e do estado do vínculo.
 
 ## Como gerar e compartilhar um convite
 
@@ -33,24 +33,28 @@ Convite somente por telefone exige número correspondente já confirmado na aute
 ## Como aceitar
 
 1. Abra o link compartilhado.
-2. Se necessário, entre ou crie sua conta pelo fluxo oferecido. Use o email do convite e conclua a confirmação de email quando exigida.
+2. Se necessário, entre ou crie sua conta pelo fluxo oferecido. Use o email do convite e confirme-o no Supabase Auth antes de aceitar.
 3. Confira fazenda, papel e validade apresentados.
 4. Selecione **Aceitar convite** explicitamente. Criar conta ou fazer login não aceita por você.
 5. Aguarde a confirmação e confira a fazenda ativa na Home.
 
-Se a conta aberta for de outra pessoa, entre com a conta destinatária. Não altere nome ou telefone de contato para tentar comprovar outra identidade.
+O aceite confere a identidade confirmada e se o emissor ainda está autorizado para aquele papel. Se a conta aberta for de outra pessoa, entre com a conta destinatária. Não altere nome ou telefone de contato para tentar comprovar outra identidade.
 
 ## Como consultar e cancelar pendentes
 
-Proprietários e gerentes veem a lista de convites pendentes e seu contador. A lista atualiza após criação ou cancelamento, sem exigir recarga de rotina. Abra **Acoes do convite** para copiar o link ou escolher **Cancelar convite**. Após a confirmação de cancelamento, o link deixa de ser válido para ingresso.
+Owners veem os convites pendentes da fazenda; Managers veem somente os convites de Cowboy. Cowboys não administram convites. A lista atualiza após criação ou cancelamento, sem exigir recarga de rotina. Abra **Acoes do convite** para copiar o link ou escolher **Cancelar convite**. Manager só pode cancelar convite de Cowboy; após a confirmação, o link deixa de ser válido para ingresso.
 
 Data de expiração passada impede aceite mesmo que o convite ainda apareça como pendente. Erro de carregamento não significa lista vazia: use **Tentar novamente**.
 
 ## Como ajustar um papel
 
-Quando autorizado, abra **Acoes do membro** e **Ajustar papel**, escolha **Novo papel** e selecione **Salvar alteracao**. A interface atual oferece esse ajuste para membros ativos que ainda não sejam Owner; não oferece ajuste de um proprietário existente por esse menu. Confira o papel exibido após a atualização. Se a ação não aparecer ou for negada, verifique seu papel, o papel da outra pessoa e a fazenda atual.
+Owner pode abrir **Acoes do membro** e **Ajustar papel**, escolher **Novo papel** e selecionar **Salvar alteracao** para um membro ativo permitido. O último Owner ativo não pode ser rebaixado. Manager e Cowboy não alteram papéis. Confira o papel exibido após a atualização; se a ação não aparecer ou for negada, verifique seu papel, o papel da outra pessoa e a fazenda atual.
 
 Não use um novo convite para alterar o papel de alguém que já é membro ativo. Reabrir um convite aceito não restaura um papel anterior. Para retornar após remoção, é necessário um novo convite emitido depois do desligamento. A disponibilidade de remoção na interface é limitada pelo estado do vínculo; este guia não ensina acesso administrativo alternativo.
+
+## Como revogar acesso
+
+Owner pode revogar vínculos de membros permitidos, exceto remover o último Owner ativo. Manager pode revogar somente vínculo de Cowboy. A revogação encerra o acesso à fazenda atual, mas não exclui a conta Supabase Auth nem outros vínculos da pessoa com outras fazendas.
 
 ## Erros, confirmação e limitações
 

@@ -1,7 +1,7 @@
 # Project Status — RebanhoSync
 
-Atualizado em: 2026-11-27
-Baseline integrada confirmada: `main@157376d90b3f3ac6ccfe806d98f1de37b2007644` (#305; documentação da entrega #304). #303 e #304 integradas; a publicação produto–classe tem evidência própria. J04/Bloco 1 são o pacote local posterior, ainda não integrado.
+Atualizado em: 2026-12-01
+Baseline integrada confirmada: `main@157376d90b3f3ac6ccfe806d98f1de37b2007644` (#305; documentação da entrega #304). #303 e #304 integradas; a publicação produto–classe tem evidência própria. J04/Bloco 1 e a entrega local de identidade, equipe e recuperação de senha continuam posteriores à baseline, sem integração remota.
 Fase atual: **Fase 24 — Release Hardening / Scale Readiness (F24.5 CLOSED / INTEGRATED; F24.6 ACTIVE; F24.6A1 CLOSED / INTEGRATED no escopo certificado)**.
 Próxima fase de desenvolvimento: **Fase 24 — mantida; nenhuma próxima frente definida nesta consolidação documental.** Implementação, curadoria e publicação produto–classe encerradas; sem nova fase ou certificação automática.
 Baseline histórica de fechamento da F24.2 (não descreve a publicação técnica de 20/11/2026): `main@41ffd254251bdcbf7ce440da9431ada2dfeaf993`; `REMOTE_INTEGRATION_BASELINE = VERIFIED`; `PRODUCTION_BACKEND = NOT_PROVISIONED`; `PRODUCTION_DATA = NONE`; `SANITARIO_V2 = EXTERNAL_BLOCKED`.
@@ -29,6 +29,8 @@ com fila heterogênea foram certificados. Kill real de processo/browser permanec
 O [Mapa Oficial de Fluxos e Contratos](../architecture/OPERATIONAL_FLOWS.md) é a referência arquitetural canônica dos fluxos operacionais. Código e migrations ativas mantêm precedência factual; os resumos deste `PROJECT_STATUS.md` registram estado e contexto, mas não redefinem contratos do mapa.
 
 ## Estado atual
+
+**Identidade, gestão da equipe e recuperação de senha — Fases 1–4, 01/12/2026:** o candidato local `codex/phase3-password-reset@5efe7103750a5464948171fffb14477ffd76eaa5` consolida quatro commits: Fase 1 `a8a3ad36`, Fase 2 `6f0c5556`, correção RLS `9e5436ca` e Fase 3 `5efe710`. A Fase 4 foi de integração e validação, sem novo código. A instalação Supabase limpa e isolada aplicou as 87 migrations em ordem; passaram 26 testes SQL de membros/convites, 1 teste RLS com JWTs reais e 27 testes React/Auth. O E2E local com Auth e Mailpit validou recuperação, callbacks inválidos/reutilizados, isolamento das sessões A/B e preservação da identidade offline, IndexedDB e operações pendentes. Em stack local separada, o controle positivo aceitou OTP válido; com TTL de 60 s e espera de 75 s, o Auth rejeitou o expirado com `otp_expired`, sem sessão e sem alteração de senha. Verification gate: **READY**. Essas evidências são locais: SMTP e URLs de Auth de produção não foram homologados. Até este registro, não houve push, PR, merge, aplicação remota de migrations ou deploy deste pacote.
 
 **J07 — Validação da Importação V2 — 27/11/2026:** a entrega está na PR
 [#312](https://github.com/maresdeandrade/RebanhoSync/pull/312), na branch

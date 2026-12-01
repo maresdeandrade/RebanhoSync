@@ -1,8 +1,8 @@
 # FAQ — Login e acesso
 
-Atualizado em: 2026-11-21
+Atualizado em: 2026-12-01
 
-As orientações J01–J05 descrevem o pacote validado localmente, ainda pendente de integração e publicação. Consulte a [disponibilidade](../../context/PROJECT_STATUS.md#estado-atual) e o [índice do guia](../USER_MANUAL_INDEX.md).
+As orientações de identidade, equipe e recuperação descrevem o candidato validado localmente, ainda sem integração ou publicação remota. Consulte a [disponibilidade](../../context/PROJECT_STATUS.md#estado-atual) e o [índice do guia](../USER_MANUAL_INDEX.md).
 
 ## Não consigo entrar. O que verificar?
 
@@ -16,7 +16,11 @@ Na tela de entrada, abra **Cadastre-se aqui**. Siga o [primeiro acesso](../scree
 
 ## Esqueci minha senha
 
-A tela atual de Login **não oferece “Esqueci minha senha”**. Esse fluxo não foi disponibilizado nem certificado por esta entrega. Procure o suporte pelo canal da sua organização. Não envie sua senha e não recrie a conta como solução genérica: isso pode deixar a nova identidade sem os vínculos anteriores.
+Na tela de Login, selecione **Esqueci minha senha**, informe o e-mail e solicite as instruções. A resposta é neutra e não revela se há uma conta associada. Se o endereço corresponder a uma conta, abra o link recebido e defina uma nova senha na rota de redefinição.
+
+O link precisa ser válido e ainda não utilizado. Links inválidos, expirados ou reutilizados são rejeitados; solicite outro pela tela de Login. Se houver falha de rede, tente novamente mais tarde. Não compartilhe o link, tokens ou senha.
+
+A validação local usou Supabase Auth e Mailpit. O cliente temporário de recuperação é isolado da sessão operacional; o E2E local também preservou sessão A, identidade offline, IndexedDB e operações pendentes ao recuperar a senha de B. Isso não homologa o SMTP nem as URLs de Auth de produção, nem garante a entrega do e-mail em produção.
 
 ## Consigo fazer um novo login sem internet?
 
@@ -24,7 +28,7 @@ Novo login exige comunicação com o serviço. Uma sessão previamente mantida p
 
 ## Minha sessão expirou. Perdi os dados?
 
-Expiração de sessão, por si, não significa perda de alterações locais. Entre novamente com a mesma conta para os fluxos que exigem acesso remoto e confira as pendências. Não limpe os dados locais. Confira um registro crítico pendente antes de tentar registrá-lo outra vez.
+Expiração de sessão, por si, não significa perda de alterações locais. Entre novamente com a mesma conta para os fluxos que exigem acesso remoto e confira as pendências. Não limpe os dados locais. No E2E local de recuperação de senha, identidade offline, IndexedDB e fila pendente foram preservados; esse resultado não substitui a conferência das pendências do seu dispositivo. Confira um registro crítico antes de tentar registrá-lo outra vez.
 
 ## Entrei, mas a fazenda não aparece
 
