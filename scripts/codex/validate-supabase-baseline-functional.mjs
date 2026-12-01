@@ -13,6 +13,8 @@ const AUTHENTICATED_TABLE_PRIVILEGE_MATRIX = {
   catalogo_doencas_notificaveis: ["SELECT"],
   catalogo_protocolos_oficiais: ["SELECT"],
   catalogo_protocolos_oficiais_itens: ["SELECT"],
+  commercial_account_farm_links: ["SELECT"],
+  commercial_accounts: ["SELECT"],
   contrapartes: ["SELECT", "INSERT", "UPDATE"],
   eventos: ["SELECT", "INSERT"],
   eventos_animais: ["SELECT"],
