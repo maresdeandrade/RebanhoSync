@@ -1,5 +1,6 @@
 /** @vitest-environment jsdom */
 import "@testing-library/jest-dom";
+import "fake-indexeddb/auto";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { MemoryRouter } from "react-router-dom";
@@ -10,6 +11,8 @@ import { showSuccess } from "@/utils/toast";
 import LotesImportar from "@/pages/LotesImportar";
 
 vi.mock("@/hooks/useAuth");
+vi.mock("@/lib/import/importOwnership", () => ({ beginImportOwnership: async () => ({ userId: "test-owner", assertSync: () => {}, assertCurrent: async () => {}, assertTransactionOwner: async () => {}, close: () => {} }) }));
+vi.mock("@/components/import/ImportHistory", () => ({ ImportHistory: () => null }));
 vi.mock("dexie-react-hooks", () => ({
   useLiveQuery: vi.fn(),
 }));
@@ -36,6 +39,7 @@ describe("LotesImportar flow", () => {
   const mockedCreateGesture = vi.mocked(createGesture);
 
   beforeEach(() => {
+    localStorage.setItem("gestao_agro_active_fazenda_id", "farm-1");
     vi.clearAllMocks();
 
     mockedUseAuth.mockReturnValue({
@@ -45,27 +49,26 @@ describe("LotesImportar flow", () => {
     mockedCreateGesture.mockResolvedValue("tx-1");
   });
 
+  it("descarta snapshot da fazenda anterior enquanto carrega a atual", () => {
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", animais: [], lotes: [], pastos: [] } as unknown as ReturnType<typeof useLiveQuery>);
+    const view = render(<MemoryRouter><LotesImportar /></MemoryRouter>);
+    mockedUseAuth.mockReturnValue({ activeFarmId: "farm-2" } as ReturnType<typeof useAuth>);
+    view.rerender(<MemoryRouter><LotesImportar /></MemoryRouter>);
+    expect(screen.getByRole("status")).toHaveTextContent(/Carregando dados da fazenda/i);
+    expect(screen.queryByRole("button", { name: /^Importar \d/ })).not.toBeInTheDocument();
+  });
+
+  it("mostra erros depois da oitava linha", () => {
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", animais: [], lotes: [], pastos: [] } as unknown as ReturnType<typeof useLiveQuery>);
+    render(<MemoryRouter><LotesImportar /></MemoryRouter>);
+    fireEvent.change(screen.getByPlaceholderText(/nome;/i), {
+      target: { value: ["nome;status", ...Array.from({ length: 10 }, (_, i) => `L-${i};X`)].join("\n") },
+    });
+    expect(screen.getByText(/Linha 11 - status/)).toBeInTheDocument();
+  });
+
   it("importa lotes validos vinculando o pasto existente", async () => {
-    mockedUseLiveQuery.mockImplementation((() => {
-      let callCount = 0;
-
-      return () => {
-        callCount += 1;
-
-        if (callCount % 2 === 1) {
-          return [] as ReturnType<typeof useLiveQuery>;
-        }
-
-        return [
-          {
-            id: "pasto-1",
-            nome: "Piquete 1",
-            fazenda_id: "farm-1",
-            deleted_at: null,
-          },
-        ] as ReturnType<typeof useLiveQuery>;
-      };
-    })());
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", lotes: [], animais: [], pastos: [{ id: "pasto-1", nome: "Piquete 1", fazenda_id: "farm-1", deleted_at: null }] } as unknown as ReturnType<typeof useLiveQuery>);
 
     render(
       <MemoryRouter
@@ -111,7 +114,7 @@ describe("LotesImportar flow", () => {
   });
 
   it("bloqueia a importacao quando o pasto informado nao existe", async () => {
-    mockedUseLiveQuery.mockReturnValue([] as ReturnType<typeof useLiveQuery>);
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", animais: [], lotes: [], pastos: [] } as unknown as ReturnType<typeof useLiveQuery>);
 
     render(
       <MemoryRouter
@@ -141,7 +144,7 @@ describe("LotesImportar flow", () => {
   });
 
   it("mostra no botao somente as linhas elegiveis em um arquivo misto", async () => {
-    mockedUseLiveQuery.mockReturnValue([] as ReturnType<typeof useLiveQuery>);
+    mockedUseLiveQuery.mockReturnValue({ farm: "farm-1", animais: [], lotes: [], pastos: [] } as unknown as ReturnType<typeof useLiveQuery>);
 
     render(
       <MemoryRouter

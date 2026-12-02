@@ -18,6 +18,8 @@ export interface FarmSyncSummary {
   syncingCount: number;
   pendingCount: number;
   rejectionCount: number;
+  /** Rejeições preservadas, inclusive aquelas já aplicadas em retry. */
+  historicalRejectionCount?: number;
   errorCount: number;
   reconcileCount: number;
   syncedAlteredCount: number;
@@ -147,16 +149,39 @@ export function getSyncStageTone(stage: SyncStage): SyncTone {
   }
 }
 
+/** Reconhece apenas evidência da mesma operação, sem inferir sucesso por fila vazia. */
+export function rejectionWasApplied(rejection: Rejection, gesture?: Gesture | null): boolean {
+  return Boolean(
+    gesture?.fazenda_id === rejection.fazenda_id &&
+    gesture.client_tx_id === rejection.client_tx_id &&
+    gesture.operation_results?.some((result) =>
+      result.matched && result.op_id === rejection.client_op_id &&
+      (result.client_op_id === undefined || result.client_op_id === rejection.client_op_id) &&
+      (result.status === "APPLIED" || result.status === "APPLIED_ALTERED") &&
+      (rejection.table !== "movement_v1" || result.movement_effective_result === "STATE_APPLIED")),
+  );
+}
+
+/** É uma declaração humana e não uma confirmação de aplicação remota. */
+export function rejectionReviewedByOperator(rejection: Rejection): boolean {
+  const entry = rejection.review_history?.at(-1);
+  return Boolean(entry?.action === "reviewed" && entry.no_pending_action_confirmed === true && entry.actor_id && entry.at && entry.reason?.trim());
+}
+
 export function buildFarmSyncSummary(
   gestures: Gesture[],
   rejections: number | Rejection[],
 ): FarmSyncSummary {
-  const rejectionCount = Array.isArray(rejections) ? rejections.length : rejections;
+  const historicalRejectionCount = Array.isArray(rejections) ? rejections.length : rejections;
+  const rejectionCount = Array.isArray(rejections)
+    ? rejections.filter((rejection) => !rejectionWasApplied(rejection, gestures.find((gesture) => gesture.client_tx_id === rejection.client_tx_id)) && !rejectionReviewedByOperator(rejection)).length
+    : rejections;
   const summary: FarmSyncSummary = {
     savedLocalCount: 0,
     syncingCount: 0,
     pendingCount: 0,
     rejectionCount,
+    historicalRejectionCount,
     errorCount: 0,
     reconcileCount: 0,
     syncedAlteredCount: 0,

@@ -1,4 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import "fake-indexeddb/auto";
+vi.mock("@/lib/supabase", () => ({ supabase: { auth: {
+  getSession: async () => ({ data: { session: { user: { id: "test-owner" } } } }),
+  onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
+} } }));
+
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { db } from "@/lib/offline/db";
 import { DEFAULT_FARM_LIFECYCLE_CONFIG } from "@/lib/farms/lifecycleConfig";
 import { previewAnimalsImportV2, previewPastosImportV2 } from "../importV2";
 import { persistImportV2Preview } from "../importV2Persistence";
@@ -18,6 +25,25 @@ function buildPreview() {
 }
 
 describe("persistImportV2Preview", () => {
+  beforeEach(async () => { await db.local_ownership.put({ key: "local-session", owner_user_id: "test-owner", updated_at: "now" }); });
+  it("não enfileira descendente de chunk que falhou e preserva linha independente", async () => {
+    const preview = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-1", importId: "import-fixo", rawText: "identificacao;sexo;pai\nPAI;M;\nFILHA;F;PAI\nOUTRO;F;", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    const parent = preview.operations.find((op) => op.record.identificacao === "PAI")!;
+    const child = preview.operations.find((op) => op.record.identificacao === "FILHA")!;
+    const independent = preview.operations.find((op) => op.record.identificacao === "OUTRO")!;
+    preview.chunks = [
+      { chunkId: "c1", index: 0, lineNumbers: [2], operations: [parent] },
+      { chunkId: "c2", index: 1, lineNumbers: [3, 4], operations: [child, independent] },
+    ];
+    const createGestureFn = vi.fn().mockRejectedValueOnce(new Error("failed")).mockResolvedValue("ok");
+    const result = await persistImportV2Preview(preview, { createGestureFn });
+    expect(createGestureFn.mock.calls[1]?.[1].map((op) => op.record.identificacao)).toEqual(["OUTRO"]);
+    expect(result.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineNumber: 3, status: "retryable" }),
+      expect.objectContaining({ lineNumber: 4, status: "imported" }),
+    ]));
+  });
+
   it("mantém sucesso parcial explícito quando um chunk falha", async () => {
     const preview = buildPreview();
     const createGestureFn = vi
@@ -45,9 +71,8 @@ describe("persistImportV2Preview", () => {
     await persistImportV2Preview(preview, { createGestureFn });
 
     expect(createGestureFn).toHaveBeenCalledTimes(2);
-    expect(createGestureFn.mock.calls[0]?.[2]).toEqual(
-      createGestureFn.mock.calls[1]?.[2],
-    );
+    expect(createGestureFn.mock.calls[0]?.[2]?.clientTxId).toEqual(createGestureFn.mock.calls[1]?.[2]?.clientTxId);
+    expect(createGestureFn.mock.calls[0]?.[2]?.clientOpIds).toEqual(createGestureFn.mock.calls[1]?.[2]?.clientOpIds);
   });
 
   it("não chama o enqueue para erro estrutural determinístico", async () => {

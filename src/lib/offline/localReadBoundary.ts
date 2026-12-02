@@ -89,6 +89,7 @@ export function isTenantSensitiveReadTable(
     tableName === "local_sanitario_participacoes" ||
     tableName === "local_animal_edit_drafts" ||
     tableName === "local_animal_edit_drafts_v2" ||
+    tableName === "local_import_lines" ||
     tableName === "sync_pull_cursors" ||
     tableName === "sync_reconcile_obligations" ||
     tableName.startsWith("queue_") ||

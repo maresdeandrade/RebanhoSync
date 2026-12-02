@@ -97,6 +97,71 @@ describe("Importação V2 — preview e contrato", () => {
     expect(preview.chunks[0]?.lineNumbers).toEqual([3, 2]);
   });
 
+  it("rejeita ciclos genealógicos sem enfileirar animais envolvidos", () => {
+    const preview = previewAnimalsImportV2({
+      entity: "animais", fazendaId: "farm-1",
+      rawText: "identificacao;sexo;pai\nA;M;B\nB;M;A",
+      existing: { animais: [], lotes: [] },
+      lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG,
+    });
+    expect(preview.summary.rejected).toBe(2);
+    expect(preview.operations).toHaveLength(0);
+  });
+
+  it("não enfileira descendente cujo progenitor foi rejeitado na prévia", () => {
+    const preview = previewAnimalsImportV2({
+      entity: "animais", fazendaId: "farm-1",
+      rawText: "identificacao;sexo;pai;lote\nFILHO;F;PAI;\nPAI;M;;INEXISTENTE",
+      existing: { animais: [], lotes: [] },
+      lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG,
+    });
+    expect(preview.summary.rejected).toBe(2);
+    expect(preview.operations).toHaveLength(0);
+  });
+
+  it("distingue lotes homônimos por chave estável mesmo em reenvio individual", () => {
+    const input = { entity: "lotes" as const, fazendaId: "farm-1", rawText: "nome;status;chave_importacao\nRecria;ativo;R1\nRecria;ativo;R2", existing: { lotes: [lote({ id: "manual", nome: "Recria" })] } };
+    const first = previewLotesImportV2(input);
+    expect(first.operations).toHaveLength(2);
+    expect(new Set(first.operations.map((op) => op.record.id)).size).toBe(2);
+    const second = previewLotesImportV2({ ...input, rawText: "nome;status;chave_importacao\nRecria;ativo;R2", existing: { lotes: [lote(first.operations[0]!.record)] } });
+    expect(second.operations[0]?.record.id).toBe(first.operations[1]?.record.id);
+  });
+
+  it("rejeita homônimos sem chave distinta sem renumerar implicitamente", () => {
+    const preview = previewLotesImportV2({ entity: "lotes", fazendaId: "farm-1", rawText: "nome;status\nRecria;ativo\nRecria;ativo" });
+    expect(preview.operations).toHaveLength(1);
+    expect(preview.summary.rejected).toBe(1);
+  });
+
+  it("rejeita referência ambígua de pasto para lote", () => {
+    const preview = previewLotesImportV2({ entity: "lotes", fazendaId: "farm-1", rawText: "nome;pasto\nRecria;Reserva", existing: { lotes: [], pastos: [pasto({ id: "p1", nome: "Reserva" }), pasto({ id: "p2", nome: "RESERVA" })] } });
+    expect(preview.operations).toHaveLength(0);
+    expect(preview.lineResults[0]?.issues[0]?.code).toBe("REFERENCE_AMBIGUOUS");
+  });
+
+  it("não escolhe arbitrariamente referência de lote com nome ambíguo", () => {
+    const preview = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-1", rawText: "identificacao;sexo;lote\nA;F;Recria", existing: { animais: [], lotes: [lote({ id: "1", nome: "Recria" }), lote({ id: "2", nome: "RECRIA" })] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    expect(preview.operations).toHaveLength(0);
+    expect(preview.lineResults[0]?.issues[0]?.code).toBe("REFERENCE_AMBIGUOUS");
+  });
+
+  it("rejeita identificação que fica vazia após normalização", () => {
+    const preview = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-1", rawText: "identificacao;sexo\n\u0301;F", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    expect(preview.operations).toHaveLength(0);
+    expect(preview.summary.rejected).toBe(1);
+  });
+
+  it("informa a posição física de erro no cabeçalho após linhas vazias", () => {
+    const preview = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-1", rawText: "\n\nidentificacao;**sexo\nA;F", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    expect(preview.lineResults.some((line) => line.lineNumber === 3 && line.issues.some((issue) => issue.code === "HEADER_INVALID"))).toBe(true);
+  });
+
+  it("informa o número físico da linha após linhas vazias", () => {
+    const preview = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-1", rawText: "\nidentificacao;sexo\n\nA;X", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    expect(preview.lineResults[0]?.lineNumber).toBe(4);
+  });
+
   it("separa linha válida de linha inválida e fornece código por linha/campo", () => {
     const preview = previewAnimalsImportV2({
       entity: "animais",

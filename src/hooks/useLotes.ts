@@ -21,15 +21,17 @@ export function useLotes(farmIdOverride?: string) {
   const { activeFarmId } = useAuth();
   const targetFarmId = farmIdOverride || activeFarmId;
 
-  return useLiveQuery(() => {
-    if (!targetFarmId) return [];
+  const snapshot = useLiveQuery(async () => {
+    if (!targetFarmId) return { farmId: targetFarmId, lotes: [] };
 
-    // PERF: Use index on 'fazenda_id' to avoid full table scan
-    // This reduces time complexity from O(N) to O(log N + M) where M is the number of lots in the farm
-    return db.state_lotes
+    const lotes = await db.state_lotes
       .where("fazenda_id")
       .equals(targetFarmId)
       .filter((l) => !l.deleted_at)
       .toArray();
+    return { farmId: targetFarmId, lotes };
   }, [targetFarmId]);
+
+  if (!targetFarmId) return [];
+  return snapshot?.farmId === targetFarmId ? snapshot.lotes : undefined;
 }

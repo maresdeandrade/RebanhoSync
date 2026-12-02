@@ -76,6 +76,19 @@ Pode incluir: identificador interno, brinco, nome/código, sexo, raça, data de 
 * Não permitir relação cross-tenant.
 * Não tratar alteração visual como correção histórica.
 
+A identificação apresentada é preservada. Para comparação de unicidade por fazenda,
+a chave usa decomposição Unicode NFD, remove marcas combinantes U+0300–U+036F e
+espaços em branco ECMAScript e converte apenas letras ASCII maiúsculas para
+minúsculas. Caracteres fora desse conjunto conservam sua distinção. Chave vazia
+é inválida. O índice remoto garante a unicidade mesmo entre dispositivos; uma
+colisão exige intervenção, sem renumerar animais. A migration falha diante de
+colisões ou ciclos existentes, preservando os dados para correção explícita.
+
+Pai e mãe desconhecidos permanecem nulos. Referências informadas devem pertencer
+à mesma fazenda; não são permitidos autorreferência ou ciclos genealógicos.
+Alterações concorrentes da genealogia são serializadas por fazenda no banco.
+A prévia de importação rejeita ciclos e dependências de linhas rejeitadas.
+
 ---
 
 ## Status atual

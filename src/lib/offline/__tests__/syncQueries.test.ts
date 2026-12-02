@@ -101,6 +101,94 @@ describe("syncQueries", () => {
     expect(summary.lastCompletedStage).toBe("synced_altered");
   });
 
+  it("mantém a rejeição auditável sem sinalizar pendência quando a mesma operação foi aplicada", async () => {
+    const tx = "tx-resolved";
+    const op = "op-resolved";
+    await db.queue_rejections.add(makeRejection(FARM_A, { client_tx_id: tx, client_op_id: op }));
+    await db.queue_gestures.add({
+      ...makeGesture(FARM_A, { client_tx_id: tx, status: "DONE", sync_result: "APPLIED", completed_at: "2026-04-07T10:00:00.000Z" }),
+      operation_results: [{ op_id: op, client_op_id: op, status: "APPLIED", matched: true, recorded_at: "2026-04-07T10:00:00.000Z" }],
+    });
+    const summary = await loadFarmSyncSummary(FARM_A);
+    expect(summary.rejectionCount).toBe(0);
+    expect(summary.historicalRejectionCount).toBe(1);
+    expect(await db.queue_rejections.count()).toBe(1);
+    expect(getFarmSyncHealth(summary).stage).toBe("healthy");
+  });
+
+  it("não resolve conflito histórico pela fila vazia nem por sucesso de outra operação", async () => {
+    await db.queue_rejections.add(makeRejection(FARM_A, { client_tx_id: "tx-rejected", client_op_id: "op-rejected", table: "movement_v1", reason_code: "MOVEMENT_LOCATION_CONFLICT" }));
+    await db.queue_gestures.bulkAdd([
+      makeGesture(FARM_A, { client_tx_id: "tx-rejected", status: "REJECTED", sync_result: "REJECTED" }),
+      { ...makeGesture(FARM_A, { client_tx_id: "tx-other", status: "DONE", sync_result: "APPLIED" }),
+        operation_results: [{ op_id: "op-other", status: "APPLIED", matched: true, recorded_at: "2026-04-07T11:00:00.000Z" }] },
+    ]);
+    const summary = await loadFarmSyncSummary(FARM_A);
+    expect(summary.rejectionCount).toBe(1);
+    expect(summary.historicalRejectionCount).toBe(1);
+    expect(await db.queue_rejections.count()).toBe(1);
+  });
+
+  it("não reativa rejeição aplicada por obrigação independente", async () => {
+    await db.queue_rejections.add(makeRejection(FARM_A, { client_tx_id: "tx-a", client_op_id: "op-a" }));
+    await db.queue_gestures.add({ ...makeGesture(FARM_A, { client_tx_id: "tx-a", status: "DONE", sync_result: "APPLIED" }),
+      operation_results: [{ op_id: "op-a", status: "APPLIED", matched: true, recorded_at: "2026-04-07T10:00:00.000Z" }] });
+    await db.sync_reconcile_obligations.put({ key: "farm-sync-a:movement-v1", fazenda_id: FARM_A, scope: "movement-v1", generation_id: "g", created_at: "2026-04-07T11:00:00.000Z", updated_at: "2026-04-07T11:00:00.000Z",
+      diagnostics: { origins: [{ client_tx_id: "tx-b", client_op_ids: ["op-b"] }] } });
+    const summary = await loadFarmSyncSummary(FARM_A);
+    expect(summary.rejectionCount).toBe(0);
+    expect(summary.reconcileCount).toBe(1);
+  });
+
+  it("reconhece a operação aplicada mesmo se outra operação do gesto permaneceu rejeitada", async () => {
+    await db.queue_rejections.bulkAdd([
+      makeRejection(FARM_A, { client_tx_id: "tx-mixed", client_op_id: "op-ok" }),
+      makeRejection(FARM_A, { client_tx_id: "tx-mixed", client_op_id: "op-bad" }),
+    ]);
+    await db.queue_gestures.add({ ...makeGesture(FARM_A, { client_tx_id: "tx-mixed", status: "REJECTED", sync_result: "REJECTED" }),
+      operation_results: [
+        { op_id: "op-ok", status: "APPLIED", matched: true, recorded_at: "2026-04-07T10:00:00.000Z" },
+        { op_id: "op-bad", status: "REJECTED", matched: true, recorded_at: "2026-04-07T10:00:00.000Z" },
+      ] });
+    const summary = await loadFarmSyncSummary(FARM_A);
+    expect(summary.rejectionCount).toBe(1);
+    expect(summary.historicalRejectionCount).toBe(2);
+    expect(await db.queue_rejections.count()).toBe(2);
+  });
+
+  it("não trata ACK aplicado como movimento efetivo quando há conflito de projeção", async () => {
+    await db.queue_rejections.add(makeRejection(FARM_A, { client_tx_id: "tx-movement", client_op_id: "op-movement", table: "movement_v1", reason_code: "MOVEMENT_LOCATION_CONFLICT" }));
+    await db.queue_gestures.add({ ...makeGesture(FARM_A, { client_tx_id: "tx-movement", status: "REJECTED", sync_result: "REJECTED" }),
+      operation_results: [{ op_id: "op-movement", status: "APPLIED", matched: true, movement_effective_result: "PROJECTION_CONFLICT", recorded_at: "2026-04-07T10:00:00.000Z" }] });
+    expect((await loadFarmSyncSummary(FARM_A)).rejectionCount).toBe(1);
+  });
+
+  it("distingue reconhecimento do operador de aplicação e mantém obrigação visível", async () => {
+    await db.queue_rejections.add({ ...makeRejection(FARM_A, { client_tx_id: "tx-old", client_op_id: "op-old" }),
+      review_history: [{ action: "reviewed", no_pending_action_confirmed: true, actor_id: "user", at: "2026-04-07T12:00:00.000Z", reason: "Conflito examinado" }] } as never);
+    await db.sync_reconcile_obligations.put({ key: "farm-sync-a:movement-v1", fazenda_id: FARM_A, scope: "movement-v1", generation_id: "g", created_at: "2026-04-07T11:00:00.000Z", updated_at: "2026-04-07T11:00:00.000Z" });
+    const summary = await loadFarmSyncSummary(FARM_A);
+    expect(summary.rejectionCount).toBe(0);
+    expect(summary.historicalRejectionCount).toBe(1);
+    expect(summary.reconcileCount).toBe(1);
+    expect(getFarmSyncHealth(summary).stage).toBe("reconcile");
+  });
+
+  it("reabertura do operador devolve rejeição à revisão", async () => {
+    await db.queue_rejections.add({ ...makeRejection(FARM_A), review_history: [
+      { action: "reviewed", no_pending_action_confirmed: true, actor_id: "user", at: "2026-04-07T12:00:00.000Z", reason: "Examinado" },
+      { action: "reopened", actor_id: "user", at: "2026-04-07T13:00:00.000Z", reason: "Nova evidência" },
+    ] });
+    expect((await loadFarmSyncSummary(FARM_A)).rejectionCount).toBe(1);
+  });
+  it("operação pendente não é ocultada pelo reconhecimento humano", async () => {
+    await db.queue_rejections.add({ ...makeRejection(FARM_A, { client_tx_id: "tx", client_op_id: "op" }),
+      review_history: [{ action: "reviewed", no_pending_action_confirmed: true, actor_id: "user", at: "2026-04-07T12:00:00.000Z", reason: "Examinado" }] });
+    await db.queue_ops.put({ client_tx_id: "tx", client_op_id: "op", table: "animais", action: "INSERT", record: {}, sync_state: "PENDING", created_at: "2026-04-07T10:00:00.000Z" });
+    expect((await loadFarmSyncSummary(FARM_A)).rejectionCount).toBe(1);
+    await db.queue_ops.delete("op");
+  });
+
   it("computes operational gesture stats without mixing farms", async () => {
     await db.queue_gestures.bulkAdd([
       makeGesture(FARM_A, { status: "DONE", sync_result: "APPLIED" }),

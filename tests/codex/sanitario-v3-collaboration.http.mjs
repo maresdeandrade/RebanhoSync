@@ -7,6 +7,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
+import pg from 'pg';
 import { finishV3Http, requireLocalImages } from './helpers/v3-http-cleanup.mjs';
 import { beginV3Run, localContext, recoverV3Runs } from './helpers/v3-run-registry.mjs';
 const label = 'rebanhosync.v3.http.run';
@@ -83,7 +84,7 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
     create(db,images.db,{POSTGRES_HOST_AUTH_METHOD:'trust'},['--publish','127.0.0.1::5432']);
     await ready('postgres',()=>{docker(['exec',db,'pg_isready','-h','127.0.0.1','-U','postgres']);return true;});
     for(const f of readdirSync('supabase/migrations').filter(x=>x.endsWith('.sql')).sort()) sql(readFileSync(`supabase/migrations/${f}`,'utf8'));
-    sql(`alter role authenticator password '${password}'; alter role supabase_auth_admin password '${password}';`,'supabase_admin');
+    sql(`alter role postgres password '${password}'; alter role authenticator password '${password}'; alter role supabase_auth_admin password '${password}';`,'supabase_admin');
     const gatewayCode = `Deno.serve({port:9000},async req=>{ const u=new URL(req.url); const match=u.pathname.startsWith('/auth/v1')?['/auth/v1','${auth}:9999']:u.pathname.startsWith('/rest/v1')?['/rest/v1','${rest}:3000']:['/functions/v1','${edge}:9000']; const target='http://'+match[1]+u.pathname.slice(match[0].length)+u.search; try {return await fetch(new Request(target,req));} catch {return new Response('Fixture dependency unavailable',{status:502});} });`;
     writeFileSync(path.join(dir,'index.ts'),gatewayCode);
     create(rest,images.rest,{
@@ -126,6 +127,51 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       insert into public.user_fazendas(user_id,fazenda_id,role) values ${users.map(u=>`('${u.id}','${u===outsider?other:farm}','${u===outsider?'owner':u.role}')`).join(',')};
       insert into public.animais(id,fazenda_id,identificacao,sexo) values ${animals.map(id=>`('${id}','${farm}','${id}','F')`).join(',')},('${foreign}','${other}','foreign','F');
       insert into public.sanitario_sync_v2_gates(fazenda_id,enabled,minimum_contract_version,maximum_contract_version,foundation_state) values('${farm}',true,3,3,'ready');`);
+    await t.test('animal identifiers and ancestry enforce farm integrity', () => {
+      const a=randomUUID(), b=randomUUID();
+      assert.equal(sql("select public.animal_identifier_key(U&'  \\00C1\\00A0B  ');"), 'ab');
+      assert.throws(() => sql(`begin; insert into public.animais(id,fazenda_id,identificacao,sexo) values ('${a}','${farm}','Á B','M'),('${b}','${farm}','ab','M'); rollback;`), /duplicate key/);
+      assert.throws(() => sql(`begin; insert into public.animais(id,fazenda_id,identificacao,sexo,pai_id) values ('${a}','${farm}','self-${a}','M','${a}'); rollback;`), /ANIMAL_GENEALOGY_CYCLE/);
+      assert.throws(() => sql(`begin; insert into public.animais(id,fazenda_id,identificacao,sexo,pai_id) values ('${a}','${farm}','cross-${a}','M','${foreign}'); rollback;`), /foreign key/);
+      assert.throws(() => sql(`begin; insert into public.animais(id,fazenda_id,identificacao,sexo,pai_id) values ('${a}','${farm}','missing-${a}','M','${randomUUID()}'); rollback;`), /foreign key/);
+      assert.throws(() => sql(`begin; insert into public.animais(id,fazenda_id,identificacao,sexo) values ('${a}','${farm}','ga-${a}','M'),('${b}','${farm}','gb-${b}','M'); update public.animais set pai_id='${b}' where id='${a}'; update public.animais set pai_id='${a}' where id='${b}'; rollback;`), /ANIMAL_GENEALOGY_CYCLE/);
+    });
+    await t.test('concurrent genealogy changes cannot form a cycle', async () => {
+      const a=randomUUID(), b=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values ('${a}','${farm}','con-a-${a}','M'),('${b}','${farm}','con-b-${b}','M');`);
+      const pgPort = Number(new URL(port(db)).port);
+      const first = new pg.Client({host:'127.0.0.1',port:pgPort,user:'postgres',password,database:'postgres'});
+      const second = new pg.Client({host:'127.0.0.1',port:pgPort,user:'postgres',password,database:'postgres'});
+      await Promise.all([first.connect(),second.connect()]);
+      try {
+        await first.query('begin'); await second.query('begin');
+        await first.query('update public.animais set pai_id=$1 where id=$2',[b,a]);
+        const competing = second.query('update public.animais set pai_id=$1 where id=$2',[a,b]);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        await first.query('commit');
+        await assert.rejects(competing, /ANIMAL_GENEALOGY_CYCLE/);
+        await second.query('rollback');
+        const result = await first.query('select pai_id from public.animais where id=$1',[b]);
+        assert.equal(result.rows[0].pai_id,null);
+      } finally { await Promise.allSettled([first.end(),second.end()]); }
+    });
+    await t.test('concurrent normalized identities conflict only inside a farm', async () => {
+      const a=randomUUID(), b=randomUUID(), c=randomUUID(), tag=`TEST-${randomUUID()}`;
+      const pgPort = Number(new URL(port(db)).port);
+      const first = new pg.Client({host:'127.0.0.1',port:pgPort,user:'postgres',password,database:'postgres'});
+      const second = new pg.Client({host:'127.0.0.1',port:pgPort,user:'postgres',password,database:'postgres'});
+      await Promise.all([first.connect(),second.connect()]);
+      try {
+        await first.query('begin'); await second.query('begin');
+        await first.query("insert into public.animais(id,fazenda_id,identificacao,sexo) values ($1,$2,$3,'M')",[a,farm,`Á ${tag}`]);
+        const competing=second.query("insert into public.animais(id,fazenda_id,identificacao,sexo) values ($1,$2,$3,'M')",[b,farm,`a${tag.toLowerCase()}`]);
+        await new Promise(resolve => setTimeout(resolve,100));
+        await first.query('commit');
+        await assert.rejects(competing, error => error.code === '23505');
+        await second.query('rollback');
+        await first.query("insert into public.animais(id,fazenda_id,identificacao,sexo) values ($1,$2,$3,'M')",[c,other,`a${tag.toLowerCase()}`]);
+      } finally { await Promise.allSettled([first.end(),second.end()]); }
+    });
     const op=(command,payload)=>({domain:'sanitario_v2',command,contract_version:3,client_op_id:randomUUID(),client_tx_id:randomUUID(),domain_op_id:randomUUID(),payload});
     const manage=(action,extra={})=>op('manage_agenda',{agenda_id:agenda,action,...extra});
     const envelope=(operation,f=farm)=>({client_id:'http-fixture-device',fazenda_id:f,client_tx_id:operation.client_tx_id,ops:[operation]});

@@ -3,6 +3,26 @@ import type { Rejection } from "./types";
 import { requireTenantSensitiveAccess, getCurrentLocalReadOwnership } from "./localReadBoundary";
 import { sanitizeDiagnosticError } from "./syncDiagnostics";
 
+/** Acrescenta ciência ou reabertura sem alterar a rejeição nem qualquer gesto. */
+export async function appendRejectionReview(
+  fazendaId: string, id: number, action: "reviewed" | "reopened", reason: string, noPendingActionConfirmed = false,
+): Promise<void> {
+  await requireTenantSensitiveAccess();
+  const owner = await getCurrentLocalReadOwnership();
+  if (owner.status !== "OWNED" || !owner.currentUserId || !reason.trim() || (action === "reviewed" && !noPendingActionConfirmed)) throw new Error("REJECTION_REVIEW_INVALID");
+  await db.transaction("rw", db.queue_rejections, async () => {
+    const current = await db.queue_rejections.get(id);
+    if (!current || current.fazenda_id !== fazendaId) throw new Error("REJECTION_REVIEW_INVALID");
+    const history = current.review_history ?? [];
+    const previous = history.at(-1)?.action;
+    if ((action === "reviewed" && previous === "reviewed") ||
+      (action === "reopened" && previous !== "reviewed")) throw new Error("REJECTION_REVIEW_STATE_CHANGED");
+    await db.queue_rejections.update(id, { review_history: [...history, {
+      action, ...(action === "reviewed" ? { no_pending_action_confirmed: true as const } : {}), actor_id: owner.currentUserId, at: new Date().toISOString(), reason: reason.trim(),
+    }] });
+  });
+}
+
 // =========================================================
 // REJECTIONS API — DLQ management for queue_rejections
 // TD-001 (M0): list, export, purge (TTL), stats

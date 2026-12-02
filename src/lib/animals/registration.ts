@@ -35,16 +35,15 @@ export function normalizeAnimalIdentifier(value: string) {
   return value
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
-    .trim()
-    .toLowerCase()
-    .replace(/\s+/g, "");
+    .replace(/\s+/g, "")
+    .replace(/[A-Z]/g, (character) => character.toLowerCase());
 }
 
 export function validateAnimalRegistrationDraft(
   draft: AnimalRegistrationDraft,
   referenceDate = new Date(),
 ): string | null {
-  if (!draft.identificacao.trim()) return "Identificação é obrigatória.";
+  if (!normalizeAnimalIdentifier(draft.identificacao)) return "Identificação é obrigatória.";
   if (draft.sexo !== "M" && draft.sexo !== "F") return "Sexo inválido.";
   // Compare dias no mesmo calendário UTC, sem tratar hoje como horário futuro.
   const referenceDay = new Date(referenceDate);

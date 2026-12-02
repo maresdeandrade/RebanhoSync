@@ -1,3 +1,5 @@
+import { getActiveFarmId } from "@/lib/storage";
+import { ImportHistory } from "@/components/import/ImportHistory";
 import { ChangeEvent, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLiveQuery } from "dexie-react-hooks";
@@ -39,14 +41,14 @@ const PastosImportar = () => {
   const [fileName, setFileName] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
 
-  const pastosExistentes = useLiveQuery(async () => {
-    if (!activeFarmId) return [];
-    return db.state_pastos
-      .where("fazenda_id")
-      .equals(activeFarmId)
-      .filter((pasto) => !pasto.deleted_at)
-      .toArray();
+  const snapshot = useLiveQuery(async () => {
+    if (!activeFarmId) return undefined;
+    const farm = activeFarmId;
+    const pastos = await db.state_pastos.where("fazenda_id").equals(farm).filter((pasto) => !pasto.deleted_at).toArray();
+    return { farm, pastos };
   }, [activeFarmId]);
+  const dataReady = Boolean(activeFarmId && snapshot?.farm === activeFarmId);
+  const pastosExistentes = dataReady ? snapshot?.pastos : undefined;
 
   const preview = useMemo(
     () =>
@@ -61,7 +63,7 @@ const PastosImportar = () => {
   );
 
   const canImport =
-    Boolean(activeFarmId) && preview.summary.valid > 0 && !isImporting;
+    Boolean(activeFarmId) && dataReady && preview.summary.valid > 0 && !isImporting;
 
   const handleFileUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -86,14 +88,17 @@ const PastosImportar = () => {
       showError("Fazenda ativa nao encontrada.");
       return;
     }
-    if (preview.summary.valid === 0) {
+    if (!dataReady || preview.summary.valid === 0) {
       showError("Nenhuma linha válida para importar.");
       return;
     }
 
     setIsImporting(true);
     try {
-      const result = await persistImportV2Preview(preview);
+      const result = await persistImportV2Preview(preview, { validateContext: () => {
+        if (getActiveFarmId() !== preview.fazendaId) throw new Error("IMPORT_FARM_CHANGED");
+      } });
+      if (getActiveFarmId() !== preview.fazendaId) return;
       await trackPilotMetric({
         fazendaId: activeFarmId,
         eventName: "import_completed",
@@ -108,6 +113,7 @@ const PastosImportar = () => {
           retryable: result.summary.retryable,
         },
       });
+      if (getActiveFarmId() !== preview.fazendaId) return;
       if (result.summary.retryable > 0) {
         showError(`${result.summary.retryable} linha(s) aguardam retry.`);
         return;
@@ -117,6 +123,7 @@ const PastosImportar = () => {
       );
       navigate("/pastos");
     } catch (error) {
+      if (getActiveFarmId() !== preview.fazendaId) return;
       console.error("[PastosImportar] failed to import pastures", error);
       showError("Nao foi possivel importar os pastos.");
     } finally {
@@ -132,6 +139,7 @@ const PastosImportar = () => {
         title="Importar pastos por planilha"
         meta={
           <>
+            {!dataReady ? <StatusBadge tone="info">Carregando dados da fazenda</StatusBadge> : <>
             <StatusBadge tone={preview.summary.valid > 0 ? "info" : "neutral"}>
               {preview.summary.valid} linha(s) pronta(s)
             </StatusBadge>
@@ -142,6 +150,7 @@ const PastosImportar = () => {
                 ? "Preview sem rejeições"
                 : `${preview.summary.rejected + preview.summary.conflicts} rejeição(ões)/conflito(s)`}
             </StatusBadge>
+            </>}
           </>
         }
         actions={
@@ -194,6 +203,11 @@ const PastosImportar = () => {
         />
       </FormSection>
 
+      <ImportHistory fazendaId={activeFarmId} entity="pastos" />
+
+      {!dataReady ? (
+        <p role="status">Carregando dados da fazenda para validar a importação.</p>
+      ) : (
       <section className="grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
         <Card>
           <CardHeader>
@@ -222,7 +236,7 @@ const PastosImportar = () => {
                       <div className="flex items-start justify-between gap-3">
                         <div>
                           <p className="font-medium text-foreground">
-                            {line.identity ?? "Identidade não informada"}
+                            {line.operation?.record.identificacao ?? line.operation?.record.nome ?? line.identity ?? "Identidade não informada"}
                           </p>
                           <p className="text-xs text-muted-foreground">
                             Linha {line.lineNumber} · operação pronta
@@ -278,9 +292,8 @@ const PastosImportar = () => {
               <div className="space-y-2">
                 {preview.lineResults
                   .flatMap((line) =>
-                    line.issues.map((issue) => ({ ...issue, status: line.status })),
+                    line.issues.map((issue) => ({ ...issue, status: line.status, displayIdentity: line.displayIdentity })),
                   )
-                  .slice(0, 8)
                   .map((issue) => (
                     <div
                       key={`${issue.lineNumber}-${issue.field}-${issue.code}`}
@@ -290,14 +303,11 @@ const PastosImportar = () => {
                         <AlertTriangle className="h-4 w-4" />
                         Linha {issue.lineNumber} - {issue.field} - {issue.code}
                       </div>
+                      {issue.displayIdentity && <p className="mt-1 font-medium">{issue.displayIdentity}</p>}
                       <p className="mt-1">{issue.message}</p>
                     </div>
                   ))}
-                {preview.summary.rejected + preview.summary.conflicts > 8 ? (
-                  <p className="text-sm text-muted-foreground">
-                    Mais {preview.summary.rejected + preview.summary.conflicts - 8} erro(s) oculto(s) no preview.
-                  </p>
-                ) : null}
+
               </div>
             )}
 
@@ -321,6 +331,7 @@ const PastosImportar = () => {
           </CardContent>
         </Card>
       </section>
+      )}
     </div>
   );
 };
