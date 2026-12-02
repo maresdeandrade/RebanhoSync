@@ -24,6 +24,7 @@ export type AnimalImportRow = {
 
 export type AnimalImportIssue = {
   lineNumber: number;
+  displayIdentity?: string;
   field: string;
   message: string;
   code?: string;
@@ -217,9 +218,9 @@ function readCell(cells: string[], index: number) {
 
 export function parseAnimalImportCsv(text: string): AnimalImportParseResult {
   const issues: AnimalImportIssue[] = [];
-  const sanitizedText = text.replace(/^\uFEFF/, "").trim();
+  const sanitizedText = text.replace(/^\uFEFF/, "");
 
-  if (!sanitizedText) {
+  if (!sanitizedText.trim()) {
     return {
       delimiter: ";",
       headers: [],
@@ -235,20 +236,18 @@ export function parseAnimalImportCsv(text: string): AnimalImportParseResult {
   }
 
   const delimiter = detectDelimiter(sanitizedText);
-  const lines = sanitizedText
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line.length > 0);
+  const lines = sanitizedText.split(/\r?\n/).map((line) => line.trim());
+  const headerIndex = lines.findIndex((line) => line.length > 0);
 
-  const rawHeaders = splitCsvLine(lines[0], delimiter);
+  const rawHeaders = splitCsvLine(lines[headerIndex], delimiter);
   const headers = rawHeaders.map(normalizeHeader);
-  issues.push(...validateHeaders(rawHeaders, headers));
+  issues.push(...validateHeaders(rawHeaders, headers).map((issue) => ({ ...issue, lineNumber: headerIndex + 1 })));
   const identificacaoIndex = findHeaderIndex(headers, "identificacao");
   const sexoIndex = findHeaderIndex(headers, "sexo");
 
   if (identificacaoIndex === -1) {
     issues.push({
-      lineNumber: 1,
+      lineNumber: headerIndex + 1,
       field: "identificacao",
       code: "HEADER_REQUIRED_MISSING",
       message: "Cabecalho obrigatorio ausente: identificacao.",
@@ -257,7 +256,7 @@ export function parseAnimalImportCsv(text: string): AnimalImportParseResult {
 
   if (sexoIndex === -1) {
     issues.push({
-      lineNumber: 1,
+      lineNumber: headerIndex + 1,
       field: "sexo",
       code: "HEADER_REQUIRED_MISSING",
       message: "Cabecalho obrigatorio ausente: sexo.",
@@ -282,7 +281,8 @@ export function parseAnimalImportCsv(text: string): AnimalImportParseResult {
   const rows: AnimalImportRow[] = [];
   const seenIdentifiers = new Map<string, number>();
 
-  for (let lineIndex = 1; lineIndex < lines.length; lineIndex += 1) {
+  for (let lineIndex = headerIndex + 1; lineIndex < lines.length; lineIndex += 1) {
+    if (!lines[lineIndex]) continue;
     const cells = splitCsvLine(lines[lineIndex], delimiter);
     const lineNumber = lineIndex + 1;
     const malformedValueIndex = cells.findIndex((cell) => cell.includes("**"));
@@ -410,5 +410,12 @@ export function parseAnimalImportCsv(text: string): AnimalImportParseResult {
     });
   }
 
+  for (const issue of issues) {
+    if (issue.lineNumber > headerIndex + 1) {
+      const cells = splitCsvLine(lines[issue.lineNumber - 1] ?? "", delimiter);
+      const identity = readCell(cells, identificacaoIndex);
+      if (identity) issue.displayIdentity = identity;
+    }
+  }
   return { delimiter, headers, rows, issues };
 }

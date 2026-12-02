@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { Link } from "react-router-dom";
 import {
@@ -39,11 +39,14 @@ import {
   exportRejections,
   getRejectionStats,
   listRejections,
+  appendRejectionReview,
   purgeRejections,
   triggerDownload,
   type RejectionStats,
 } from "@/lib/offline/rejections";
 import { db } from "@/lib/offline/db";
+import { rejectionWasApplied, rejectionReviewedByOperator } from "@/lib/offline/syncPresentation";
+import { Textarea } from "@/components/ui/textarea";
 import type { Gesture, Operation, Rejection } from "@/lib/offline/types";
 import { showError, showSuccess } from "@/utils/toast";
 
@@ -105,7 +108,10 @@ function readNullableId(
   return typeof value === "string" ? value : undefined;
 }
 
-function describeRollback(action: string, operation?: Operation | null) {
+function describeRollback(action: string, operation?: Operation | null, rejection?: Rejection | null) {
+  if (rejection?.table === "movement_v1") {
+    return "A rejeição e o resultado da movimentação foram preservados. Consulte o histórico e o estado atual antes de uma nova intenção.";
+  }
   if (operation?.record.domain === "sanitario_v2" && operation.record.command === "apply_factual_core") {
     return "Fato sanitário preservado neste aparelho. O reenvio explícito mantém a identidade do fato e da baixa de estoque, sem autorizar novos usos.";
   }
@@ -116,24 +122,6 @@ function describeRollback(action: string, operation?: Operation | null) {
     return "Rollback local aplicado: o registro voltou ao estado visivel neste aparelho.";
   }
   return "Rollback local aplicado: o estado anterior foi restaurado neste aparelho.";
-}
-
-function rejectionWasApplied(rejection: Rejection, gesture?: Gesture | null) {
-  return (
-    gesture?.fazenda_id === rejection.fazenda_id &&
-    gesture.client_tx_id === rejection.client_tx_id &&
-    gesture?.status === "DONE" &&
-    (gesture.sync_result === "APPLIED" ||
-      gesture.sync_result === "APPLIED_ALTERED") &&
-    gesture.operation_results?.some(
-      (result) =>
-        result.matched &&
-        result.op_id === rejection.client_op_id &&
-        (result.client_op_id === undefined ||
-          result.client_op_id === rejection.client_op_id) &&
-        (result.status === "APPLIED" || result.status === "APPLIED_ALTERED"),
-    ) === true
-  );
 }
 
 function describeRejectionReasonLabel(reasonCode: string) {
@@ -293,14 +281,25 @@ function describeOperation(
 
 export default function Reconciliacao() {
   const { activeFarmId } = useAuth();
-  const rejectionCount =
-    useLiveQuery(
-      () =>
-        activeFarmId
-          ? db.queue_rejections.where("fazenda_id").equals(activeFarmId).count()
-          : 0,
-      [activeFarmId],
-    ) || 0;
+  return <ReconciliacaoFarm key={activeFarmId ?? "no-farm"} activeFarmId={activeFarmId} />;
+}
+
+function ReconciliacaoFarm({ activeFarmId }: { activeFarmId: string | null }) {
+  // Observe o conteúdo dos gestos e das operações, não apenas o número de rejeições.
+  // ACK/retry muda classificação mesmo quando a quantidade preservada é constante.
+  const rejectionSnapshot = useLiveQuery(async () => {
+    if (!activeFarmId) return "";
+    const [rejections, gestures] = await Promise.all([
+      db.queue_rejections.where("fazenda_id").equals(activeFarmId).toArray(),
+      db.queue_gestures.where("fazenda_id").equals(activeFarmId).toArray(),
+    ]);
+    const ids = gestures.map((gesture) => gesture.client_tx_id);
+    const ops = ids.length ? await db.queue_ops.where("client_tx_id").anyOf(ids).toArray() : [];
+    return JSON.stringify([rejections, gestures, ops]);
+  }, [activeFarmId]);
+  const requestGeneration = useRef(0);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; requestGeneration.current += 1; }; }, []);
   const lotes = useLiveQuery(
     () =>
       activeFarmId
@@ -322,6 +321,9 @@ export default function Reconciliacao() {
   const [selectedRejection, setSelectedRejection] = useState<Rejection | null>(
     null,
   );
+  const [reviewReason, setReviewReason] = useState("");
+  const [reviewConfirmed, setReviewConfirmed] = useState(false);
+  const [isReviewing, setIsReviewing] = useState(false);
   const [purgeDialogOpen, setPurgeDialogOpen] = useState(false);
   const [purgeDryRunCount, setPurgeDryRunCount] = useState<number | null>(null);
   const [isPurging, setIsPurging] = useState(false);
@@ -329,12 +331,12 @@ export default function Reconciliacao() {
   const [isResetting, setIsResetting] = useState(false);
 
   const hydrateOperations = useCallback(
-    async (rejections: Rejection[], replace = false) => {
+    async (rejections: Rejection[], replace = false, isCurrent: () => boolean = () => true) => {
       const txIds = Array.from(
         new Set(rejections.map((item) => item.client_tx_id)),
       );
       if (txIds.length === 0) {
-        if (replace) {
+        if (replace && isCurrent()) {
           setOperationsById(new Map());
           setGesturesByTxId(new Map());
         }
@@ -345,6 +347,7 @@ export default function Reconciliacao() {
         db.queue_ops.where("client_tx_id").anyOf(txIds).toArray(),
         db.queue_gestures.bulkGet(txIds),
       ]);
+      if (!isCurrent()) return;
       setOperationsById((current) => {
         const next = replace ? new Map<string, Operation>() : new Map(current);
         for (const op of ops) {
@@ -365,38 +368,44 @@ export default function Reconciliacao() {
 
   const loadFirstPage = useCallback(async () => {
     if (!activeFarmId) return;
+    const generation = ++requestGeneration.current;
+    const isCurrent = () => mounted.current && requestGeneration.current === generation;
     setIsLoading(true);
     try {
       const [page, summary] = await Promise.all([
         listRejections(activeFarmId, { limit: PAGE_SIZE }),
         getRejectionStats(activeFarmId),
       ]);
-      await hydrateOperations(page.items, true);
+      await hydrateOperations(page.items, true, isCurrent);
+      if (!isCurrent()) return;
       setItems(page.items);
       setNextCursor(page.nextCursor);
       setStats(summary);
     } catch (error: unknown) {
       const message =
         error instanceof Error ? error.message : "Falha ao carregar rejeicoes.";
-      showError(message);
+      if (isCurrent()) showError(message);
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
   }, [activeFarmId, hydrateOperations]);
 
   useEffect(() => {
     void loadFirstPage();
-  }, [loadFirstPage, rejectionCount]);
+  }, [loadFirstPage, rejectionSnapshot]);
 
   const loadMore = async () => {
     if (!activeFarmId || !nextCursor) return;
+    const generation = requestGeneration.current;
+    const isCurrent = () => mounted.current && requestGeneration.current === generation;
     setIsLoading(true);
     try {
       const page = await listRejections(activeFarmId, {
         limit: PAGE_SIZE,
         cursorBefore: nextCursor,
       });
-      await hydrateOperations(page.items);
+      await hydrateOperations(page.items, false, isCurrent);
+      if (!isCurrent()) return;
       setItems((current) => [...current, ...page.items]);
       setNextCursor(page.nextCursor);
     } catch (error: unknown) {
@@ -404,9 +413,9 @@ export default function Reconciliacao() {
         error instanceof Error
           ? error.message
           : "Falha ao carregar mais itens.";
-      showError(message);
+      if (isCurrent()) showError(message);
     } finally {
-      setIsLoading(false);
+      if (isCurrent()) setIsLoading(false);
     }
   };
 
@@ -414,25 +423,33 @@ export default function Reconciliacao() {
     () => new Map((lotes ?? []).map((lote) => [lote.id, lote.nome])),
     [lotes],
   );
+  const wasApplied = useCallback((rejection: Rejection) =>
+    !operationsById.has(rejection.client_op_id) &&
+    rejectionWasApplied(rejection, gesturesByTxId.get(rejection.client_tx_id)),
+  [gesturesByTxId, operationsById]);
+  const wasReviewed = useCallback((rejection: Rejection) => {
+    const op = operationsById.get(rejection.client_op_id);
+    return wasApplied(rejection) || ((!op || op.sync_state === "REJECTED") && rejectionReviewedByOperator(rejection));
+  }, [wasApplied, operationsById]);
   const canRetryRejection = useCallback(
     (
       rejection: Rejection,
       operation?: Operation | null,
-      gesture?: Gesture | null,
+      _gesture?: Gesture | null,
     ) =>
-      !rejectionWasApplied(rejection, gesture) &&
+      !wasReviewed(rejection) &&
       !NON_RETRYABLE_REASON_CODES.has(rejection.reason_code) &&
-      (!operation ||
-        operation.sync_state === "REJECTED" ||
-        operation.sync_state === undefined),
-    [],
+      Boolean(operation &&
+        (operation.sync_state === "REJECTED" ||
+          operation.sync_state === undefined)),
+    [wasReviewed],
   );
   const resolvedCount = useMemo(
     () =>
       items.filter((item) =>
-        rejectionWasApplied(item, gesturesByTxId.get(item.client_tx_id)),
+        wasReviewed(item),
       ).length,
-    [items, gesturesByTxId],
+    [items, wasReviewed],
   );
   const retryableCount = useMemo(
     () =>
@@ -453,17 +470,19 @@ export default function Reconciliacao() {
     ? (gesturesByTxId.get(selectedRejection.client_tx_id) ?? null)
     : null;
   const selectedResolved = selectedRejection
-    ? rejectionWasApplied(selectedRejection, selectedGesture)
+    ? wasReviewed(selectedRejection)
     : false;
   const selectedPresentation = selectedRejection
     ? describeOperation(selectedRejection, selectedOperation, lotesById)
     : null;
   const selectedRollbackDescription = selectedRejection
-    ? describeRollback(selectedRejection.action, selectedOperation)
+    ? describeRollback(selectedRejection.action, selectedOperation, selectedRejection)
     : null;
   const selectedNextStep = selectedRejection
     ? selectedResolved
-      ? "Operação aplicada em uma sincronização posterior; a rejeição original permanece apenas como histórico."
+      ? wasApplied(selectedRejection)
+        ? "Operação aplicada em uma sincronização posterior; a rejeição original permanece apenas como histórico. A reconciliação é acompanhada separadamente."
+        : "Revisada pelo operador; isso não afirma que a operação foi aplicada. A rejeição permanece no histórico."
       : describeNextStep(selectedRejection)
     : null;
   const selectedCanRetry = selectedRejection
@@ -546,6 +565,20 @@ export default function Reconciliacao() {
     }
   };
 
+  const handleReview = async () => {
+    if (!activeFarmId || selectedRejection?.id == null) return;
+    setIsReviewing(true);
+    try {
+      await appendRejectionReview(activeFarmId, selectedRejection.id,
+        rejectionReviewedByOperator(selectedRejection) ? "reopened" : "reviewed", reviewReason, reviewConfirmed);
+      setSelectedRejection(null); setReviewReason(""); setReviewConfirmed(false);
+      await loadFirstPage();
+      showSuccess("Revisão registrada no histórico da rejeição.");
+    } catch (error) {
+      showError(error instanceof Error ? error.message : "Não foi possível registrar a revisão.");
+    } finally { setIsReviewing(false); }
+  };
+
   const handleRetry = async (rejection: Rejection) => {
     const operation = operationsById.get(rejection.client_op_id);
     if (!canRetryRejection(rejection, operation)) {
@@ -599,7 +632,7 @@ export default function Reconciliacao() {
             ) : null}
             {resolvedCount > 0 ? (
               <StatusBadge tone="success">
-                {resolvedCount} aplicada(s) após sincronização
+                {resolvedCount} sem revisão pendente
               </StatusBadge>
             ) : null}
             {retryableCount > 0 ? (
@@ -644,7 +677,7 @@ export default function Reconciliacao() {
           ) : null}
           {resolvedCount > 0 ? (
             <StatusBadge tone="success">
-              {resolvedCount} resolvida(s) após sincronização
+              {resolvedCount} sem revisão pendente
             </StatusBadge>
           ) : null}
           <DropdownMenu>
@@ -671,17 +704,16 @@ export default function Reconciliacao() {
           {items.map((rejection) => {
             const operation =
               operationsById.get(rejection.client_op_id) ?? null;
-            const resolved = rejectionWasApplied(
-              rejection,
-              gesturesByTxId.get(rejection.client_tx_id),
-            );
+            const resolved = wasReviewed(rejection);
             const presentation = describeOperation(
               rejection,
               operation,
               lotesById,
             );
             const nextStep = resolved
-              ? "Operação aplicada em uma sincronização posterior; a rejeição original permanece apenas como histórico."
+              ? wasApplied(rejection)
+                ? "Operação aplicada em uma sincronização posterior; a rejeição original permanece apenas como histórico. A reconciliação é acompanhada separadamente."
+                : "Revisada pelo operador; isso não afirma que a operação foi aplicada. A rejeição permanece no histórico."
               : describeNextStep(rejection);
             const canRetry = canRetryRejection(
               rejection,
@@ -703,16 +735,18 @@ export default function Reconciliacao() {
                         <StatusBadge tone="danger">
                           {describeRejectionReasonLabel(rejection.reason_code)}
                         </StatusBadge>
-                        <StatusBadge tone="warning">
-                          Rollback aplicado
-                        </StatusBadge>
+                        {rejection.table !== "movement_v1" ? (
+                          <StatusBadge tone="warning">Rollback aplicado</StatusBadge>
+                        ) : (
+                          <StatusBadge tone="neutral">Resultado preservado</StatusBadge>
+                        )}
                         <StatusBadge
                           tone={
                             resolved ? "success" : canRetry ? "info" : "warning"
                           }
                         >
                           {resolved
-                            ? "Aplicada após reenvio"
+                            ? wasApplied(rejection) ? "Aplicada após reenvio" : "Revisada pelo operador"
                             : canRetry
                               ? "Pode reenfileirar"
                               : "Corrigir no fluxo"}
@@ -843,7 +877,7 @@ export default function Reconciliacao() {
 
       <Dialog
         open={!!selectedRejection}
-        onOpenChange={(open) => !open && setSelectedRejection(null)}
+        onOpenChange={(open) => { if (!open) { setSelectedRejection(null); setReviewReason(""); setReviewConfirmed(false); } }}
       >
         <DialogContent className="max-w-xl">
           <DialogHeader>
@@ -949,6 +983,27 @@ export default function Reconciliacao() {
             </div>
           ) : null}
 
+          {selectedRejection && !wasApplied(selectedRejection) ? (
+            <div className="space-y-2 rounded-lg border p-3 text-sm">
+              <p>A revisão é uma declaração do operador e não confirma aplicação nem remove pendências.</p>
+              {selectedRejection.review_history?.map((entry, index) => (
+                <p key={`${entry.at}-${index}`} className="text-muted-foreground">
+                  {entry.action === "reviewed" ? "Revisada" : "Reaberta"} · {formatDate(entry.at)} · {entry.actor_id}: {entry.reason}
+                </p>
+              ))}
+              <label className="block" htmlFor="review-reason">Justificativa da revisão</label>
+              <Textarea id="review-reason" value={reviewReason} onChange={(event) => setReviewReason(event.target.value)} />
+              {!rejectionReviewedByOperator(selectedRejection) ? (
+                <label className="flex items-start gap-2">
+                  <input type="checkbox" checked={reviewConfirmed} onChange={(event) => setReviewConfirmed(event.target.checked)} />
+                  Confirmo que não há ação operacional pendente para esta rejeição.
+                </label>
+              ) : null}
+              <Button type="button" variant="outline" disabled={isReviewing || !reviewReason.trim() || (!rejectionReviewedByOperator(selectedRejection) && !reviewConfirmed)} onClick={() => void handleReview()}>
+                {rejectionReviewedByOperator(selectedRejection) ? "Reabrir revisão" : "Marcar como revisada"}
+              </Button>
+            </div>
+          ) : null}
           <DialogFooter>
             {selectedCanRetry ? (
               <Button

@@ -1,11 +1,17 @@
 /** @vitest-environment jsdom */
 import "fake-indexeddb/auto";
+vi.mock("@/lib/supabase", () => ({ supabase: { auth: {
+  getSession: async () => ({ data: { session: { user: { id: "test-owner" } } } }),
+  onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
+} } }));
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_FARM_LIFECYCLE_CONFIG } from "@/lib/farms/lifecycleConfig";
 import { db } from "@/lib/offline/db";
 import { createGesture, getCreateGestureDiagnostic } from "@/lib/offline/ops";
-import { previewAnimalsImportV2 } from "../importV2";
+import { deterministicImportUuid, previewAnimalsImportV2 } from "../importV2";
 import { persistImportV2Preview } from "../importV2Persistence";
+import { loadImportHistory } from "../importTracking";
 
 const HEADER =
   "identificacao;sexo;especie;lote;data_nascimento;data_entrada;origem;raca;nome;rfid;schema_version;template_version";
@@ -53,6 +59,8 @@ async function clearStores() {
   await Promise.all([
     db.state_animais.clear(),
     db.queue_gestures.clear(),
+    db.queue_rejections.clear(),
+    db.local_import_lines.clear(),
     db.queue_ops.clear(),
   ]);
 }
@@ -65,12 +73,121 @@ describe("animal import createGesture regression", () => {
       removeItem: () => undefined,
     });
     await clearStores();
+    await db.local_ownership.put({ key: "local-session", owner_user_id: "test-owner", updated_at: "now" });
   });
 
   afterEach(async () => {
     await clearStores();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("mantém linha e confirmação individual após saída da fila e isola por fazenda", async () => {
+    await persistImportV2Preview(preview(2));
+    const gesture = (await db.queue_gestures.toArray())[0]!;
+    const ops = await db.queue_ops.toArray();
+    ops.sort((a, b) => a.record.payload.import_line - b.record.payload.import_line);
+    await db.queue_gestures.update(gesture.client_tx_id, {
+      status: "REJECTED", sync_result: "REJECTED",
+      operation_results: [
+        { op_id: ops[0]!.client_op_id, status: "APPLIED", matched: true, recorded_at: "2026-01-01" },
+        { op_id: ops[1]!.client_op_id, status: "REJECTED", matched: true, recorded_at: "2026-01-01", reason_code: "INVALID", reason_message: "Dados inválidos" },
+      ],
+    });
+    await db.queue_ops.delete(ops[0]!.client_op_id);
+    expect(await loadImportHistory("outra-fazenda", "animais")).toEqual([]);
+    expect(await loadImportHistory("farm-create-gesture", "animais")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineNumber: 2, status: "applied" }),
+      expect.objectContaining({ lineNumber: 3, status: "rejected", reason: "Dados inválidos" }),
+    ]));
+  });
+
+  it("mostra retry pendente mesmo preservando rejeição histórica", async () => {
+    await persistImportV2Preview(preview(1));
+    const gesture = (await db.queue_gestures.toArray())[0]!;
+    const op = (await db.queue_ops.toArray())[0]!;
+    await db.queue_rejections.add({ fazenda_id: gesture.fazenda_id, client_tx_id: gesture.client_tx_id, client_op_id: op.client_op_id, table: op.table, action: op.action, reason_code: "FAIL", reason_message: "falhou", created_at: "2026-01-01" });
+    await db.queue_ops.update(op.client_op_id, { sync_state: "PENDING" });
+    await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", operation_results: [{ op_id: op.client_op_id, status: "REJECTED", matched: true, recorded_at: "2026-01-01" }] });
+    expect((await loadImportHistory(gesture.fazenda_id, "animais"))[0]?.status).toBe("pending");
+    expect(await db.queue_rejections.count()).toBe(1);
+  });
+
+  it("não classifica progenitor remotamente rejeitado como importado no retry", async () => {
+    const p = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-create-gesture", importId: "retry-parent", rawText: "identificacao;sexo;pai\nPAI;M;\nFILHA;F;PAI\nOUTRO;F;", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    const find = (name: string) => p.operations.find((op) => op.record.identificacao === name)!;
+    p.chunks = [{ chunkId: "c1", index: 0, lineNumbers: [2], operations: [find("PAI")] }, { chunkId: "c2", index: 1, lineNumbers: [3,4], operations: [find("FILHA"), find("OUTRO")] }];
+    const prefix = `${p.fazendaId}|${p.importId}|c1`;
+    const opId = deterministicImportUuid(`${prefix}|line|2`);
+    const txId = await createGesture(p.fazendaId, [find("PAI")], { clientTxId: deterministicImportUuid(`${prefix}|tx`), clientOpIds: [opId] });
+    await db.queue_ops.update(opId, { sync_state: "REJECTED" });
+    await db.queue_gestures.update(txId, { status: "REJECTED", sync_result: "REJECTED", operation_results: [{ op_id: opId, status: "REJECTED", matched: true, recorded_at: "2026-01-01" }] });
+    const result = await persistImportV2Preview(p);
+    expect(result.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineNumber: 2, status: "conflict" }),
+      expect.objectContaining({ lineNumber: 3, status: "retryable" }),
+      expect.objectContaining({ lineNumber: 4, status: "imported" }),
+    ]));
+    expect(await db.state_animais.get(String(find("FILHA").record.id))).toBeUndefined();
+  });
+
+  it("retoma falha parcial entre chunks sem duplicar linha independente", async () => {
+    const p = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-create-gesture", importId: "retry-chunks", rawText: "identificacao;sexo;pai\nPAI;M;\nFILHA;F;PAI\nOUTRO;F;", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    const find = (name: string) => p.operations.find((op) => op.record.identificacao === name)!;
+    p.chunks = [{ chunkId: "c1", index: 0, lineNumbers: [2], operations: [find("PAI")] }, { chunkId: "c2", index: 1, lineNumbers: [3,4], operations: [find("FILHA"), find("OUTRO")] }];
+    let fail = true;
+    const writer: typeof createGesture = async (...args) => {
+      if (fail) { fail = false; throw new Error("falha local induzida"); }
+      return createGesture(...args);
+    };
+    const first = await persistImportV2Preview(p, { createGestureFn: writer });
+    expect(first.summary).toMatchObject({ imported: 1, retryable: 2 });
+    const second = await persistImportV2Preview(p, { createGestureFn: writer });
+    expect(second.summary).toMatchObject({ imported: 3, retryable: 0 });
+    expect(await db.state_animais.count()).toBe(3);
+    expect(await db.queue_ops.count()).toBe(3);
+  });
+
+  it("apresenta a identificação original sem confundi-la com a chave normalizada", async () => {
+    await persistImportV2Preview(previewForIdentity("Á B", "apresentacao"));
+    expect((await loadImportHistory("farm-create-gesture", "animais"))[0]?.identity).toBe("Á B");
+  });
+
+  it("preserva erros da prévia e falha local por linha após reabertura", async () => {
+    const p = previewAnimalsImportV2({ entity: "animais", fazendaId: "farm-create-gesture", importId: "report-partial", rawText: "identificacao;sexo\nOK;F\nERRO;X", existing: { animais: [], lotes: [] }, lifecycleConfig: DEFAULT_FARM_LIFECYCLE_CONFIG });
+    await persistImportV2Preview(p, { createGestureFn: async () => { throw new Error("falha local"); } });
+    const reopened = await loadImportHistory(p.fazendaId, "animais");
+    expect(reopened).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineNumber: 2, status: "retryable", reason: "falha local" }),
+      expect.objectContaining({ lineNumber: 3, status: "preview_error" }),
+    ]));
+    expect(await loadImportHistory("outra-fazenda", "animais")).toEqual([]);
+  });
+
+  it("desfaz metadados locais se a fazenda muda durante a gravação do relatório", async () => {
+    const p = preview(2);
+    let checks = 0;
+    await expect(persistImportV2Preview(p, { validateContext: () => { if (++checks === 4) throw new Error("IMPORT_FARM_CHANGED"); } })).rejects.toThrow("IMPORT_FARM_CHANGED");
+    expect(await db.local_import_lines.count()).toBe(0);
+    expect(await db.queue_ops.count()).toBe(0);
+  });
+
+  it("interrompe os próximos chunks após troca de fazenda e preserva o primeiro", async () => {
+    const p = preview(2);
+    p.chunks = p.operations.map((op, index) => ({ chunkId: `chunk-${index}`, index, lineNumbers: [index + 2], operations: [op] }));
+    let currentFarm = p.fazendaId;
+    const writer: typeof createGesture = async (...args) => {
+      const result = await createGesture(...args);
+      currentFarm = "other-farm";
+      return result;
+    };
+    const result = await persistImportV2Preview(p, { createGestureFn: writer, validateContext: () => { if (currentFarm !== p.fazendaId) throw new Error("IMPORT_FARM_CHANGED"); } });
+    expect(await db.queue_ops.count()).toBe(1);
+    expect(await db.state_animais.count()).toBe(1);
+    expect(result.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lineNumber: 2, status: "imported" }),
+      expect.objectContaining({ lineNumber: 3, status: "retryable" }),
+    ]));
   });
 
   it("persiste atomicamente uma operação válida no createGesture isolado", async () => {

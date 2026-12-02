@@ -1919,6 +1919,8 @@ export interface EventoComercial {
 }
 
 export interface Gesture {
+  /** Local-only attribution; synchronization outcomes remain in operation_results. */
+  import_lines?: Array<{ import_id: string; entity: "animais" | "lotes" | "pastos"; line: number; identity: string; client_op_id: string }>;
   /** Local command identity only; queue_ops and factual tables retain the payload/receipts. */
   calf_journey_command?: {
     version: 1;
@@ -1941,7 +1943,17 @@ export interface Gesture {
   operation_results?: SyncOperationAuditResult[];
 }
 
+export interface RejectionReviewEntry {
+  action: "reviewed" | "reopened";
+  no_pending_action_confirmed?: true;
+  actor_id: string;
+  at: string;
+  reason: string;
+}
+
 export interface Rejection {
+  /** Anotações locais auditáveis, sem modificar o resultado original. */
+  review_history?: RejectionReviewEntry[];
   id?: number;
   client_tx_id: string;
   client_op_id: string;

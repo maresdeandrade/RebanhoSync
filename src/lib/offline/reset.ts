@@ -22,6 +22,7 @@ const FARM_SCOPED_TABLES = [
   db.event_eventos_movimentacao,
   db.event_eventos_reproducao,
   db.event_eventos_financeiro,
+  db.local_import_lines,
   db.queue_gestures,
   db.queue_ops,
   db.queue_rejections,

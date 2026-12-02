@@ -107,15 +107,17 @@ const Lotes = () => {
   const referenceDate = factualReferenceDate ?? initialReferenceDate;
   const { observedLotPerformanceById } = useOccupancyData(activeFarmId ?? "", referenceDate);
 
-  const totalAnimais = useLiveQuery(async () => {
-    if (!lotes?.length) return 0;
+  const lotesKey = lotes ? JSON.stringify([activeFarmId, ...lotes.map((lote) => lote.id).sort()]) : null;
+  const totalAnimaisSnapshot = useLiveQuery(async () => {
+    if (!lotes || !lotesKey) return null;
 
     let total = 0;
     for (const lote of lotes) {
       total += await db.state_animais.where("lote_id").equals(lote.id).count();
     }
-    return total;
-  }, [lotes]);
+    return { key: lotesKey, total };
+  }, [lotes, lotesKey]);
+  const totalAnimais = totalAnimaisSnapshot && totalAnimaisSnapshot.key === lotesKey ? totalAnimaisSnapshot.total : undefined;
 
   const ativos = lotes?.filter((lote) => lote.status === "ativo").length ?? 0;
   const comPasto = lotes?.filter((lote) => Boolean(lote.pasto_id)).length ?? 0;
@@ -128,8 +130,12 @@ const Lotes = () => {
         description="Estado atual dos agrupamentos do rebanho. Movimentacoes e manejos executados ficam no historico do lote."
         meta={
           <>
-            <StatusBadge tone="neutral">{lotes?.length ?? 0} lotes</StatusBadge>
-            <StatusBadge tone="success">{ativos} ativos</StatusBadge>
+            {activeFarmId && lotes ? (
+              <>
+                <StatusBadge tone="neutral">{lotes.length} lotes</StatusBadge>
+                <StatusBadge tone="success">{ativos} ativos</StatusBadge>
+              </>
+            ) : null}
           </>
         }
         actions={
@@ -148,7 +154,7 @@ const Lotes = () => {
         }
       />
 
-      {lotes && lotes.length > 0 ? (
+      {activeFarmId && lotes && lotes.length > 0 ? (
         <section aria-label="Resumo dos lotes" className="grid gap-3 sm:grid-cols-3">
           <MetricCard
             label="Lotes ativos"
@@ -174,7 +180,11 @@ const Lotes = () => {
         </section>
       ) : null}
 
-      {!lotes || lotes.length === 0 ? (
+      {!activeFarmId ? (
+        <p className="text-sm text-muted-foreground">Selecione uma fazenda para consultar os lotes.</p>
+      ) : lotes === undefined ? (
+        <p role="status" className="text-sm text-muted-foreground">Carregando lotes...</p>
+      ) : lotes.length === 0 ? (
         <EmptyState
           icon={Layers}
           title="Nenhum lote cadastrado"

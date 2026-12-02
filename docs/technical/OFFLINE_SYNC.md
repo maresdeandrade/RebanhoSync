@@ -243,6 +243,17 @@ Terminalidade e retry são decididos por operação:
 
 Uma gesture com resultado misto converge por operação. O retry preserva identidade quando representa o mesmo fato, não remove evidência de rejeição e não duplica operações já aplicadas.
 
+O histórico de rejeições é distinto da contagem operacional de itens a revisar.
+A resolução da mesma operação exige correspondência exata de fazenda, gesture e
+operação. Uma intenção posterior distinta não demonstra por si só a resolução
+da rejeição anterior: sem vínculo demonstrável, o histórico permanece sujeito
+a revisão. O operador pode declarar, com justificativa e confirmação explícita,
+que não resta ação operacional; a declaração e sua eventual reabertura ficam
+no histórico local e não comprovam aplicação. Nenhuma classificação dispensa
+operações ou reconciliações pendentes. O Dexie v42 guarda resultados locais de
+prévia e persistência por linha; gestos preservam o vínculo com `client_op_id`.
+O acompanhamento deriva a confirmação remota da fila e do resultado por operação.
+
 ### Dexie e cutover
 
 - schema Dexie v28;

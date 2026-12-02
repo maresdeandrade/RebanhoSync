@@ -1,3 +1,5 @@
+import { getActiveFarmId } from "@/lib/storage";
+import { ImportHistory } from "@/components/import/ImportHistory";
 import { ChangeEvent, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useLiveQuery } from "dexie-react-hooks";
@@ -15,7 +17,6 @@ import {
 } from "@/lib/import/importV2Persistence";
 import { previewAnimalsImportV2 } from "@/lib/import/importV2";
 import { useAuth } from "@/hooks/useAuth";
-import { useLotes } from "@/hooks/useLotes";
 import { trackPilotMetric } from "@/lib/telemetry/pilotMetrics";
 import { showError, showSuccess } from "@/utils/toast";
 import { Button } from "@/components/ui/button";
@@ -36,19 +37,22 @@ const AnimaisImportar = () => {
   const navigate = useNavigate();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const { activeFarmId, farmLifecycleConfig } = useAuth();
-  const lotes = useLotes();
   const [csvText, setCsvText] = useState("");
   const [fileName, setFileName] = useState<string | null>(null);
   const [isImporting, setIsImporting] = useState(false);
 
-  const animaisExistentes = useLiveQuery(async () => {
-    if (!activeFarmId) return [];
-    return db.state_animais
-      .where("fazenda_id")
-      .equals(activeFarmId)
-      .filter((animal) => !animal.deleted_at)
-      .toArray();
+  const snapshot = useLiveQuery(async () => {
+    if (!activeFarmId) return undefined;
+    const farm = activeFarmId;
+    const [animais, lotes] = await Promise.all([
+      db.state_animais.where("fazenda_id").equals(farm).filter((animal) => !animal.deleted_at).toArray(),
+      db.state_lotes.where("fazenda_id").equals(farm).filter((lote) => !lote.deleted_at).toArray(),
+    ]);
+    return { farm, animais, lotes };
   }, [activeFarmId]);
+  const dataReady = Boolean(activeFarmId && snapshot?.farm === activeFarmId);
+  const animaisExistentes = dataReady ? snapshot?.animais : undefined;
+  const lotes = dataReady ? snapshot?.lotes : undefined;
 
   const preview = useMemo(
     () =>
@@ -74,7 +78,7 @@ const AnimaisImportar = () => {
   );
 
   const canImport =
-    Boolean(activeFarmId) && preview.summary.valid > 0 && !isImporting;
+    Boolean(activeFarmId) && dataReady && preview.summary.valid > 0 && !isImporting;
 
   const handleFileUpload = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -100,7 +104,7 @@ const AnimaisImportar = () => {
       return;
     }
 
-    if (preview.summary.valid === 0) {
+    if (!dataReady || preview.summary.valid === 0) {
       showError("Nenhuma linha válida para importar.");
       return;
     }
@@ -108,7 +112,10 @@ const AnimaisImportar = () => {
     setIsImporting(true);
 
     try {
-      const result = await persistImportV2Preview(preview);
+      const result = await persistImportV2Preview(preview, { validateContext: () => {
+        if (getActiveFarmId() !== preview.fazendaId) throw new Error("IMPORT_FARM_CHANGED");
+      } });
+      if (getActiveFarmId() !== preview.fazendaId) return;
       await trackPilotMetric({
         fazendaId: activeFarmId,
         eventName: "import_completed",
@@ -123,6 +130,7 @@ const AnimaisImportar = () => {
           retryable: result.summary.retryable,
         },
       });
+      if (getActiveFarmId() !== preview.fazendaId) return;
       const newConflicts = Math.max(
         0,
         result.summary.conflicts - preview.summary.conflicts,
@@ -147,6 +155,7 @@ const AnimaisImportar = () => {
       );
       navigate("/animais");
     } catch (error) {
+      if (getActiveFarmId() !== preview.fazendaId) return;
       console.error("[AnimaisImportar] failed to import animals", error);
       showError("Nao foi possivel importar os animais.");
     } finally {
@@ -162,6 +171,7 @@ const AnimaisImportar = () => {
         title="Importar animais por planilha"
         meta={
           <>
+            {!dataReady ? <StatusBadge tone="info">Carregando dados da fazenda</StatusBadge> : <>
             <StatusBadge tone={preview.summary.valid > 0 ? "info" : "neutral"}>
               {preview.summary.valid} linha(s) pronta(s)
             </StatusBadge>
@@ -172,6 +182,7 @@ const AnimaisImportar = () => {
                 ? "Preview sem rejeições"
                 : `${preview.summary.rejected + preview.summary.conflicts} rejeição(ões)/conflito(s)`}
             </StatusBadge>
+            </>}
           </>
         }
         actions={
@@ -232,6 +243,11 @@ const AnimaisImportar = () => {
         </CardContent>
       </Card>
 
+      <ImportHistory fazendaId={activeFarmId} entity="animais" />
+
+      {!dataReady ? (
+        <p role="status">Carregando dados da fazenda para validar a importação.</p>
+      ) : (
       <section className="grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
         <Card>
           <CardHeader>
@@ -260,7 +276,7 @@ const AnimaisImportar = () => {
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0 flex-1">
                           <p className="font-medium text-foreground">
-                            {line.identity ?? "Identidade não informada"}
+                            {line.operation?.record.identificacao ?? line.operation?.record.nome ?? line.identity ?? "Identidade não informada"}
                           </p>
                           <p className="text-xs text-muted-foreground">
                             Linha {line.lineNumber} · operação pronta
@@ -316,9 +332,8 @@ const AnimaisImportar = () => {
               <div className="space-y-2">
                 {preview.lineResults
                   .flatMap((line) =>
-                    line.issues.map((issue) => ({ ...issue, status: line.status })),
+                    line.issues.map((issue) => ({ ...issue, status: line.status, displayIdentity: line.displayIdentity })),
                   )
-                  .slice(0, 8)
                   .map((issue) => (
                     <div
                       key={`${issue.lineNumber}-${issue.field}-${issue.code}`}
@@ -328,14 +343,11 @@ const AnimaisImportar = () => {
                         <AlertTriangle className="h-4 w-4" />
                         Linha {issue.lineNumber} · {issue.field} · {issue.code}
                       </div>
+                      {issue.displayIdentity && <p className="mt-1 font-medium">{issue.displayIdentity}</p>}
                       <p className="mt-1">{issue.message}</p>
                     </div>
                   ))}
-                {preview.summary.rejected + preview.summary.conflicts > 8 && (
-                  <p className="text-sm text-muted-foreground">
-                    Mais {preview.summary.rejected + preview.summary.conflicts - 8} erro(s) oculto(s) no preview.
-                  </p>
-                )}
+
               </div>
             )}
 
@@ -359,6 +371,7 @@ const AnimaisImportar = () => {
           </CardContent>
         </Card>
       </section>
+      )}
     </div>
   );
 };

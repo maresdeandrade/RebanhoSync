@@ -169,5 +169,7 @@ describe("lookup normalizers", () => {
   it("normalizes lookup strings and identifiers", () => {
     expect(normalizeLookupValue("  Fêmea Nelore  ")).toBe("femea nelore");
     expect(normalizeAnimalIdentifier(" BR - 001 ")).toBe("br-001");
+    expect(normalizeAnimalIdentifier("  Á\u00a0B  ")).toBe("ab");
+    expect(normalizeAnimalIdentifier("Ω A")).toBe("Ωa");
   });
 });

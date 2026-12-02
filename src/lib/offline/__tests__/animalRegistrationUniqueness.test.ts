@@ -26,6 +26,28 @@ describe('unicidade transacional do cadastro individual', () => {
     expect(await db.queue_ops.count()).toBe(1);
   });
 
+  it('rejeita chave vazia após normalização nos escritores diretos', async () => {
+    await expect(createGesture(farm, input('animal-1', "\u0301"))).rejects.toThrow('ANIMAL_IDENTIFICATION_INVALID');
+    await createGesture(farm, input('animal-2', 'BR-002'));
+    await expect(createGesture(farm, [{ table: 'animais', action: 'UPDATE', record: { id: 'animal-2', identificacao: "\u0301" } }])).rejects.toThrow('ANIMAL_IDENTIFICATION_INVALID');
+  });
+
+  it('protege inserts de outros escritores mesmo sem opção explícita', async () => {
+    await createGesture(farm, input('animal-1', 'BR-001'));
+    await expect(createGesture(farm, input('animal-2', 'br - 001'))).rejects.toThrow('ANIMAL_IDENTIFICATION_DUPLICATE');
+    expect(await db.queue_gestures.count()).toBe(1);
+  });
+
+  it('rejeita edição para identificação normalizada de outro animal e permite manter a própria', async () => {
+    await createGesture(farm, input('animal-1', 'BR-001'), options);
+    await createGesture(farm, input('animal-2', 'BR-002'), options);
+    const update = (identificacao: string) => [{ table: 'animais', action: 'UPDATE' as const,
+      record: { id: 'animal-2', identificacao } }];
+    await expect(createGesture(farm, update(' br - 001 '))).rejects.toThrow('ANIMAL_IDENTIFICATION_DUPLICATE');
+    await expect(createGesture(farm, update('br-002'))).resolves.toBeTruthy();
+    expect((await db.state_animais.get('animal-1'))?.identificacao).toBe('BR-001');
+  });
+
   it('permite a mesma identificação em fazendas diferentes', async () => {
     await createGesture(farm, input('animal-1'), options);
     await createGesture(otherFarm, input('animal-2'), options);

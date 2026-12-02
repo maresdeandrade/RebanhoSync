@@ -47,6 +47,10 @@ describe("animal registration date validation", () => {
     ).toBeNull();
   });
 
+  it("rejeita identificação cuja chave normalizada é vazia", () => {
+    expect(validateAnimalRegistrationDraft({ ...draft, identificacao: "\u0301" })).toBe("Identificação é obrigatória.");
+  });
+
   it("rejeita entrada anterior ao nascimento", () => {
     expect(
       validateAnimalRegistrationDraft({
