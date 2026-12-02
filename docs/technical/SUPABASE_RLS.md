@@ -141,6 +141,26 @@ ativo, e convite antigo não restaura vínculo revogado.
 conta em `auth.users` nem outros vínculos com fazendas. RPCs de criação/cancelamento
 de convite e administração de membros serializam decisões pela linha da fazenda.
 
+### Contas comerciais
+
+A migration `20261201150000_commercial_accounts_foundation.sql` mantém identidade Auth,
+membership operacional e responsabilidade financeira como conceitos distintos.
+`commercial_accounts.financial_responsible_user_id` identifica quem responde pela conta;
+`commercial_account_farm_links` registra solicitações e vínculos históricos com fazendas.
+Ser owner ou membro de uma fazenda não cria vínculo comercial automaticamente.
+
+As duas tabelas têm RLS habilitada. `authenticated` possui somente `SELECT` direto,
+filtrado ao responsável financeiro na conta e ao responsável ou owner ativo da fazenda
+nos vínculos; escritas diretas são revogadas e as alterações passam por RPCs com
+`SECURITY DEFINER`, `search_path` controlado e validação server-side. A aprovação do
+vínculo exige owner ativo, e um índice parcial em `fazenda_id` impede mais de um vínculo
+`active` por fazenda. A transferência mantém o destinatário pendente separado e troca o
+responsável financeiro somente após aceite autenticado desse destinatário.
+
+`get_commercial_account_active_animal_count` é acessível ao responsável financeiro e
+deriva a contagem sem persistir cópia: IDs distintos de animais `ativo`, não excluídos,
+em fazendas não excluídas com vínculo comercial `active`.
+
 Cada tabela tenant-scoped deve avaliar:
 
 - RLS habilitada;
