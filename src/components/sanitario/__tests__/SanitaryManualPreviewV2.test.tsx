@@ -463,7 +463,7 @@ describe("SanitaryManualPreviewV2", () => {
         productClass: "vacina_brucelose_b19",
       },
     });
-    expect(screen.getByText("Agenda manual criada como intenção futura."))
+    expect(await screen.findByText("Agenda manual criada como intenção futura."))
       .toBeInTheDocument();
   });
 
