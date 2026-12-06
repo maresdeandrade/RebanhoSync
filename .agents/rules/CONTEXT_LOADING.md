@@ -4,9 +4,9 @@ Roteador de contexto e seleção de skills. Recebe o bootstrap de entrada defini
 
 ## Contexto mínimo e seleção
 
-Comece por arquivos-alvo, testes diretamente relacionados e AGENTS local já identificado no bootstrap. Escolha **uma skill principal e no máximo uma skill de apoio**, somente por interseção técnica concreta e justificada; não carregar skills por palavra incidental nem abrir todo o catálogo para decidir.
+Comece por arquivos-alvo, testes diretamente relacionados e AGENTS local já identificado no bootstrap. Escolha uma skill principal e no máximo uma skill de apoio, somente por interseção técnica concreta e justificada; não carregar skills por palavra incidental nem abrir todo o catálogo para decidir.
 
-Ponto de intervenção incerto: `repository-context-retrieval`, com busca dirigida antes de leitura ampla. Encerre cada subetapa com resultado/evidência na conversa antes de trocar a principal; não acumule skills sob nomes de fases. Não criar documento, handoff, delegação ou pausa de aprovação sem necessidade técnica.
+Ponto de intervenção incerto: `repository-context-retrieval`, com busca dirigida antes de leitura ampla. Aplique a reutilização de CORE_RULES.md na busca inicial. Preserve resultados e evidências relevantes ao trocar a skill principal, sem relatório intermediário obrigatório; não acumule skills sob nomes de fases. Não criar documento, handoff, delegação ou pausa de aprovação sem necessidade técnica.
 
 ## Rotas dentro de IMPLEMENTATION
 
@@ -18,7 +18,7 @@ Risco crítico prevalece sobre tamanho. Estas rotas não são modos, skills ou g
 | B — Incremento funcional | Inspecionar → plano curto na conversa → implementar → testar resultado funcional observável → entregar pelo gate. |
 | C — Contrato crítico | Diagnóstico dirigido → patch incremental → testes de falha → revisão proporcional → gate. Preservar idempotência, RLS, concorrência, retries, histórico factual, isolamento e compatibilidade. |
 
-Descoberta/diagnóstico sem autorização de escrita encerram antes da correção. Quando a implementação já estiver autorizada, retome-a após delimitar a causa/alvo e continue até a entrega; nova aprovação somente para decisão essencial pendente ou condição de parada de `AGENTS.md`.
+Descoberta, diagnóstico e revisão sem autorização de escrita não corrigem. Em IMPLEMENTATION, ao concluir uma skill ou receber NOT READY no gate, retome a implementação para resolver lacunas autorizadas e viáveis; repita só a verificação afetada. O gate não corrige nem amplia autorização. Condições de encerramento seguem `AGENTS.md`.
 
 ## Catálogo dirigido
 
@@ -42,7 +42,7 @@ Abra somente a linha pertinente, junto da implementação e dos testes afetados.
 
 Antes de alterar writers, Eventos, Agenda, `state_*`, sync/retry/reconciliação, read models, bulk ou fluxos operacionais, consultar `docs/architecture/OPERATIONAL_FLOWS.md`. Se a fonte de verdade exigir determinação explícita, consultar `docs/context/SOURCE_OF_TRUTH.md`. Não carregar esses documentos por mera menção.
 
-Em sync/offline, considerar concorrência, duplicidade, sucesso parcial, interrupção de rede, fechamento/reabertura, reprocessamento e conflito local-remoto; em banco/RLS, considerar isolamento, callers, clientes antigos/offline e convergência. Testes e checks seguem o risco efetivamente alterado, conforme `rtk.md`.
+Em sync/offline e banco/RLS, aplicar os procedimentos das skills pertinentes e a política de compatibilidade e transição de CORE_RULES.md. Testes e checks seguem o risco efetivamente alterado, conforme `rtk.md`.
 
 ### Continuidade, consulta e suporte
 
@@ -66,14 +66,14 @@ Selecionar por necessidade, **sem encadeamento universal**:
 | Revisão independente necessária | `superpowers:requesting-code-review`; `dispatching-parallel-agents` apenas para trabalhos independentes sem disputa de estado |
 | Conferir alegações ainda sem evidência conferida | `superpowers:verification-before-completion`; gate final reaproveita evidências válidas |
 
-`superpowers:using-superpowers` orienta a seleção inicial, subordinada ao bootstrap e à precedência do projeto. Não ativa todas as demais skills.
+`superpowers:using-superpowers` orienta a seleção inicial, subordinada ao bootstrap e à precedência do projeto. Não ativa todas as demais skills. Não reinvoque uma skill vigente nem reinicie seu procedimento por mera retomada ou referência. Encerramento de procedimento não encerra o objetivo autorizado.
 
 Adaptações obrigatórias às instruções genéricas do plugin:
 
-- Não impor plano formal, arquivo de plano, aprovação repetida, worktree, dependências, commits ou limpeza por rotina. Inspecionar o estado Git antes de decidir isolamento; respeitar autorização para operações e ferramentas/modelos realmente disponíveis no host.
-- Em bug/comportamento novo, observar RED pela causa esperada antes da correção e GREEN depois, quando viável; refatoração exige caracterização prévia, sem RED artificial. Não apagar trabalho existente/concorrente para reiniciar TDD, criar testes artificiais para docs/microcopy ou executar suíte global por rotina.
+- Não impor plano formal, arquivo de plano, aprovação repetida, worktree, dependências, commits ou limpeza por rotina. Decidir isolamento pelo estado Git; respeitar autorização e recursos do host.
+- Observar RED pela causa esperada e GREEN após correção, quando viável; reutilizar RED válido. Refatoração exige caracterização, sem RED artificial. Não apagar trabalho existente para reiniciar TDD nem criar testes artificiais para docs/microcopy.
 - Revisão precisa de alvo/baseline explícitos; patch não commitado inclui staged/untracked, não `HEAD..HEAD`. Autorrevisão não é independente; ao delegar, fornecer escopo, contratos, arquivos permitidos, baseline e proibições. Não simular agente nem alterar configuração global para habilitá-lo.
-- Reutilizar testes/revisão apenas com conteúdo, baseline e condições relevantes inalterados. Repetir somente evidência afetada ou ausente; não criar conferência ou gate concorrente. Falha crítica não resolvida impede READY. Build, E2E, Supabase e suíte ampliada dependem de risco/aceite e autorização conforme `rtk.md`, não do plugin.
+- Reutilizar evidências conforme rebanhosync-verification-gate; repetir só as afetadas ou ausentes. Falha crítica não resolvida impede READY. Validações e autorização seguem `rtk.md` e `AGENTS.md`, não o plugin.
 - `prepare-pr` só após READY; integração, publicação e `finishing-a-development-branch` não são continuação automática da entrega.
 
 ## Expansão de contexto
