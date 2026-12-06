@@ -81,7 +81,7 @@ Confirmar:
 Avaliar:
 
 - ordem e dependências;
-- compatibilidade forward com clientes locais ainda não sincronizados;
+- evolução forward-only, operações pendentes, compatibilidade de versões efetivamente exigida e transição coordenada conforme `CORE_RULES.md`;
 - lock e custo de backfill;
 - dados inválidos preexistentes;
 - `NOT NULL`, enum, unique, FK e índice em tabelas populadas;
@@ -91,15 +91,7 @@ Avaliar:
 
 ### 6. Validar contratos de domínio
 
-Aplicar apenas os contratos relevantes:
-
-- Agenda = intenção futura;
-- Evento = fato executado;
-- fechamento de Agenda = estado administrativo, não histórico;
-- `state_*` = estado atual/read model;
-- Protocolo = regra/configuração;
-- tags/sinais/insights = auxiliares;
-- decisão crítica = fonte técnica explícita.
+Aplicar os invariantes pertinentes de `CORE_RULES.md`. Fechamento de Agenda é estado administrativo, não histórico; decisão crítica exige fonte técnica explícita.
 
 Não converter dedup lógico do core em constraint física sem decisão explícita, auditoria dos dados e plano de migration/sync.
 
