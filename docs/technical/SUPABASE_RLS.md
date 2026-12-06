@@ -160,6 +160,18 @@ responsável financeiro somente após aceite autenticado desse destinatário.
 `get_commercial_account_active_animal_count` é acessível ao responsável financeiro e
 deriva a contagem sem persistir cópia: IDs distintos de animais `ativo`, não excluídos,
 em fazendas não excluídas com vínculo comercial `active`.
+COM-02, pela migration `20261204003500_commercial_account_capacity_com02.sql`, adiciona `contracted_animal_capacity` nullable
+(`NULL` significa não configurada; zero é válido) e `capacity_version`, incrementada somente
+quando a capacidade muda efetivamente. `get_commercial_account_capacity_snapshot` é
+restrita ao responsável financeiro e deriva consumo, saldo, excedente e os status
+`NOT_CONFIGURED`, `WITHIN_LIMIT`, `AT_LIMIT` e `OVER_LIMIT` da contagem canônica.
+`OVER_LIMIT` é informativo: não bloqueia nem reescreve fatos pecuários.
+
+`admin_set_commercial_account_capacity` exige sessão autenticada e `is_app_admin()`,
+rejeita alteração da própria conta financeira e compara a versão esperada sob lock da
+conta. O UUID da operação sustenta replay idempotente; alterações efetivas e no-ops
+geram ações distintas no registro append-only `app_admin_audit_events`. Escritas diretas
+nas tabelas comerciais permanecem revogadas.
 
 Cada tabela tenant-scoped deve avaliar:
 
