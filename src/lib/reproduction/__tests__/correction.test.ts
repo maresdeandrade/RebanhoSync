@@ -109,6 +109,14 @@ describe("append-only reproductive corrections", () => {
     await db.queue_gestures.clear();
   });
 
+  it("preserva a precisão diária ao corrigir diagnóstico retrospectivo", async () => {
+    await seedAnimal("cow-day");
+    await registerService("cow-day", "service-day", "2025-01-10T10:00:00.000Z");
+    await registerReproductionGesture({ fazendaId: "farm-1", animalId: "cow-day", eventId: "diag-day", data: { tipo: "diagnostico", resultadoDiagnostico: "positivo", episodeEventoId: "service-day", dataOcorrencia: "2025-02-10" } });
+    await registerReproductionGesture({ fazendaId: "farm-1", animalId: "cow-day", eventId: "corrected-day", corrigeEventoId: "diag-day", occurredAt: "2025-02-10T12:00:00-03:00", data: { tipo: "diagnostico", resultadoDiagnostico: "negativo" } });
+    expect((await db.event_eventos.get("corrected-day"))?.payload).toMatchObject({ occurrence_precision: "day", occurrence_date: "2025-02-10" });
+  });
+
   it("creates a diagnosis correction, preserves the original and recalculates PRENHA to VAZIA", async () => {
     await seedAnimal("cow-diagnosis");
     await registerService("cow-diagnosis", "service-diagnosis");

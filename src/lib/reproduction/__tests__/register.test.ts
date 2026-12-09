@@ -151,6 +151,100 @@ describe("buildReproductionGesture", () => {
     ).toThrowError(EventValidationError);
   });
 
+  it("persiste a data efetiva informada e calcula a previsão pelo serviço", async () => {
+    await seedAnimal("matrix");
+    const built = await prepareReproductionGesture({
+      fazendaId: "farm-1", animalId: "matrix", occurredAt: "2026-12-03T12:00:00.000Z",
+      data: { tipo: "cobertura", machoId: "bull", dataOcorrencia: "2026-02-28", horaOcorrencia: "09:30" },
+    });
+    const event = built.ops.find(op => op.table === "eventos");
+    const detail = built.ops.find(op => op.table === "eventos_reproducao");
+    expect(new Date(event!.record.occurred_at).toLocaleDateString("en-CA")).toBe("2026-02-28");
+    expect(detail!.record.payload.data_prevista_parto).toBe("2026-12-08");
+  });
+
+  it("interpreta o horário informado na referência de São Paulo", async () => {
+    await seedAnimal("matrix");
+    const result = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", data: { tipo: "IA", machoId: "bull", dataOcorrencia: "2026-02-28", horaOcorrencia: "23:30" } });
+    expect(result.ops.find(op => op.table === "eventos")?.record.occurred_at).toBe("2026-03-01T02:30:00.000Z");
+    expect(result.ops.find(op => op.table === "eventos_reproducao")?.record.payload.data_prevista_parto).toBe("2026-12-08");
+  });
+
+  it("preserva data retrospectiva sem inventar precisão de horário", async () => {
+    await seedAnimal("matrix");
+    const result = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", data: { tipo: "IA", machoId: "bull", dataOcorrencia: "2025-01-01" } });
+    const event = result.ops.find(op => op.table === "eventos");
+    expect(event?.record.payload.occurrence_precision).toBe("day");
+    expect(event?.record.payload.occurrence_date).toBe("2025-01-01");
+  });
+
+  it("vincula diagnóstico automático ao serviço aberto na data do manejo", async () => {
+    await seedAnimal("matrix");
+    await seedService({id:"service-before",animalId:"matrix",occurredAt:"2025-01-01T12:00:00Z"});
+    const result = await prepareReproductionGesture({fazendaId:"farm-1",animalId:"matrix",data:{tipo:"diagnostico",resultadoDiagnostico:"positivo",episodeLinkMethod:"auto_last_open_service",dataOcorrencia:"2025-02-01"}});
+    const detail = result.ops.find(op => op.table === "eventos_reproducao")!;
+    expect(detail.record.payload).toMatchObject({episode_evento_id:"service-before",episode_link_method:"auto_last_open_service"});
+  });
+
+  it("não usa serviço posterior ao vincular diagnóstico retrospectivo", async () => {
+    await seedAnimal("matrix");
+    await seedService({id:"service-old",animalId:"matrix",occurredAt:"2025-01-01T12:00:00Z"});
+    await seedService({id:"negative-later",animalId:"matrix",tipo:"diagnostico",occurredAt:"2025-03-01T12:00:00Z"});
+    await db.event_eventos_reproducao.update("negative-later",{payload:{schema_version:1,resultado:"negativo",episode_evento_id:"service-old"}});
+    await seedService({id:"service-new",animalId:"matrix",occurredAt:"2025-04-01T12:00:00Z"});
+    const result = await prepareReproductionGesture({fazendaId:"farm-1",animalId:"matrix",data:{tipo:"diagnostico",resultadoDiagnostico:"positivo",episodeLinkMethod:"auto_last_open_service",dataOcorrencia:"2025-02-01"}});
+    expect(result.ops.find(op => op.table === "eventos_reproducao")?.record.payload.episode_evento_id).toBe("service-old");
+  });
+
+  it("não infere vínculo automático quando serviço e diagnóstico têm ordem diária desconhecida", async () => {
+    await seedAnimal("matrix");
+    await seedService({id:"service-same-day",animalId:"matrix",occurredAt:"2025-01-01T12:00:00Z"});
+    await expect(prepareReproductionGesture({fazendaId:"farm-1",animalId:"matrix",data:{tipo:"diagnostico",resultadoDiagnostico:"negativo",episodeLinkMethod:"auto_last_open_service",dataOcorrencia:"2025-01-01"}})).rejects.toBeInstanceOf(EventValidationError);
+  });
+
+  it("não encerra prenhez confirmada ao tentar registrar serviço posterior", async () => {
+    await seedAnimal("matrix");
+    await db.state_animais.update("matrix", { payload: { taxonomy_facts: { prenhez_confirmada: true, data_prevista_parto: "2026-10-01" } } });
+    await seedService({ id: "old-service", animalId: "matrix", occurredAt: "2025-01-01T12:00:00Z" });
+    await seedService({ id: "old-diagnosis", animalId: "matrix", tipo: "diagnostico", occurredAt: "2025-02-01T12:00:00Z" });
+    await db.event_eventos_reproducao.update("old-diagnosis", { payload: { schema_version: 1, resultado: "positivo", episode_evento_id: "old-service" } });
+    await expect(prepareReproductionGesture({
+      fazendaId: "farm-1", animalId: "matrix", eventId: "new-service",
+      occurredAt: "2026-02-01T12:00:00Z", data: { tipo: "cobertura", machoId: "bull" },
+    })).rejects.toBeInstanceOf(EventValidationError);
+    expect((await db.state_animais.get("matrix"))?.payload.taxonomy_facts?.prenhez_confirmada).toBe(true);
+    expect(await db.event_eventos.get("new-service")).toBeUndefined();
+  });
+
+  it("rejeita serviço inserido antes de diagnóstico posterior mesmo se esse diagnóstico encerrar o ciclo", async () => {
+    await seedAnimal("matrix");
+    await seedService({ id: "old-service", animalId: "matrix", occurredAt: "2025-01-01T12:00:00Z" });
+    await seedService({ id: "positive", animalId: "matrix", tipo: "diagnostico", occurredAt: "2025-02-01T12:00:00Z" });
+    await db.event_eventos_reproducao.update("positive", { payload: { schema_version: 1, resultado: "positivo", episode_evento_id: "old-service" } });
+    await seedService({ id: "negative", animalId: "matrix", tipo: "diagnostico", occurredAt: "2026-03-01T12:00:00Z" });
+    await db.event_eventos_reproducao.update("negative", { payload: { schema_version: 1, resultado: "negativo", episode_evento_id: "old-service" } });
+    await expect(prepareReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", occurredAt: "2026-02-01T12:00:00Z", data: { tipo: "IA", machoId: "bull" } })).rejects.toBeInstanceOf(EventValidationError);
+  });
+  it("rejeita serviço retrospectivo que tornaria diagnóstico posterior incompatível com seu ciclo", async () => {
+    await seedAnimal("matrix");
+    await seedService({ id: "old-service", animalId: "matrix", occurredAt: "2025-01-01T12:00:00Z" });
+    await seedService({ id: "later-diagnosis", animalId: "matrix", tipo: "diagnostico", occurredAt: "2025-03-01T12:00:00Z" });
+    await db.event_eventos_reproducao.update("later-diagnosis", { payload: { schema_version: 1, resultado: "positivo", episode_evento_id: "old-service" } });
+    await expect(prepareReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "new-service", occurredAt: "2025-02-01T12:00:00Z", data: { tipo: "IA", machoId: "bull" } })).rejects.toBeInstanceOf(EventValidationError);
+  });
+
+  it.each(["2023-12-31", "2999-01-01", "2026-02-30", ""])(
+    "rejeita data de manejo inválida %s antes de criar gesto", async (date) => {
+      await seedAnimal("matrix");
+      await expect(registerReproductionGesture({
+        fazendaId: "farm-1", animalId: "matrix",
+        data: { tipo: "cobertura", machoId: "bull", dataOcorrencia: date },
+      })).rejects.toBeInstanceOf(EventValidationError);
+      expect(await db.queue_gestures.count()).toBe(0);
+      expect(await db.event_eventos.count()).toBe(0);
+    },
+  );
+
   it("builds factual parto without inventing a previous episode", () => {
     const result = buildReproductionGesture({
       fazendaId: "farm-1",

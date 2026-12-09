@@ -41,6 +41,17 @@ const detailOp: Operation = {
 };
 
 describe("reproduction diagnosis sync contract", () => {
+  it("compara episódios pelo instante real, não por representação textual", () => {
+    const episode = { id: 'service-1', fazenda_id: 'farm-1', animal_id: 'cow-1', occurred_at: '2026-03-01T09:00:00-03:00' };
+    const event = { ...eventOp.record, occurred_at: '2026-03-01T11:00:00Z' };
+    expect(validatePregnancyDiagnosis({ detail: detailOp.record, event, episode, episodeType: 'IA', fazendaId: 'farm-1' })).toBe('INVALID_EPISODE_CHRONOLOGY');
+  });
+
+  it("aceita vínculo causal no mesmo dia com hora desconhecida", () => {
+    const episode = { id: 'service-1', fazenda_id: 'farm-1', animal_id: 'cow-1', occurred_at: '2026-03-01T15:00:00Z', payload: { occurrence_precision: 'day', occurrence_date: '2026-03-01' } };
+    const event = { ...eventOp.record, occurred_at: '2026-03-01T12:00:00Z' };
+    expect(validatePregnancyDiagnosis({ detail: detailOp.record, event, episode, episodeType: 'IA', fazendaId: 'farm-1' })).toBeNull();
+  });
   it("blocks the detail when the base event has not been applied", async () => {
     const dependency = await resolveReproductionDiagnosisDependency({
       operation: detailOp,
@@ -111,6 +122,11 @@ describe("reproduction diagnosis sync contract", () => {
       ...persisted,
       observacoes: "divergent",
     })).toBe(false);
+  });
+  it("detecta identidade divergente em microssegundos no replay", () => {
+    const persisted = { ...eventOp.record, occurred_at: '2026-03-01T10:00:00.000100Z' };
+    const requested = { ...persisted, occurred_at: '2026-03-01T10:00:00.000200Z' };
+    expect(sameReproductionDiagnosisRecord('eventos', persisted, requested)).toBe(false);
   });
 
   it("recognizes birth dependents and preserves their semantic replay", () => {

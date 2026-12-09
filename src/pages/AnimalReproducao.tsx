@@ -33,6 +33,7 @@ import type {
 } from "@/lib/offline/types";
 import { buildReproductionDashboard } from "@/lib/reproduction/dashboard";
 import { registerReproductionGesture } from "@/lib/reproduction/register";
+import { reproductiveCivilDate } from "@/lib/reproduction/status";
 import { showError, showSuccess } from "@/utils/toast";
 
 type EnrichedEvent = Evento & {
@@ -107,6 +108,7 @@ function withTipo(
   return {
     ...previous,
     tipo,
+    ...(tipo === "parto" ? { dataOcorrencia: undefined } : {}),
     episodeEventoId: null,
     episodeLinkMethod: undefined,
   };
@@ -117,7 +119,10 @@ export default function AnimalReproducao() {
   const { id } = useParams();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [data, setData] = useState<ReproductionEventData>(INITIAL_FORM);
+  const [data, setData] = useState<ReproductionEventData>(() => {
+    const now = new Date();
+    return { ...INITIAL_FORM, dataOcorrencia: reproductiveCivilDate(now) };
+  });
   const [initializedTipo, setInitializedTipo] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [showAllHistory, setShowAllHistory] = useState(false);
@@ -301,7 +306,7 @@ export default function AnimalReproducao() {
           <>
             <AnimalCategoryBadge categoriaLabel={categoriaLabel} />
             <StatusBadge tone={getStatusTone(reproResumo?.reproStatus.status)}>
-              {reproResumo
+              {reproResumo?.reproStatus.inconsistency ? "Historico inconsistente" : reproResumo
                 ? (REPRO_STATUS_LABEL[reproResumo.reproStatus.status] ??
                   reproResumo.reproStatus.status)
                 : "Sem leitura"}
@@ -337,6 +342,7 @@ export default function AnimalReproducao() {
             <ReproductionForm
               fazendaId={animal.fazenda_id}
               animalId={animal.id}
+              permiteDataOcorrencia
               data={data}
               onChange={setData}
             />

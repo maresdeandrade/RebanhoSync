@@ -525,7 +525,7 @@ export default function ReproductionDashboard() {
                             <StatusBadge
                               tone={getStatusTone(animal.reproStatus.status)}
                             >
-                              {STATUS_LABEL[animal.reproStatus.status]}
+                              {animal.reproStatus.inconsistency ? "Historico inconsistente" : STATUS_LABEL[animal.reproStatus.status]}
                             </StatusBadge>
                             <StatusBadge tone={getUrgencyTone(animal.urgency)}>
                               {animal.urgency === "atencao"
@@ -668,7 +668,7 @@ export default function ReproductionDashboard() {
                   filter: "paridas" as ReproDashboardFilter,
                 },
                 {
-                  label: "Femeas aptas",
+                  label: "Femeas para avaliar",
                   value: dashboardData.focus.femeasAptas,
                   filter: "vazias" as ReproDashboardFilter,
                 },
@@ -837,7 +837,7 @@ export default function ReproductionDashboard() {
                     <StatusBadge
                       tone={getStatusTone(selectedAnimal.reproStatus.status)}
                     >
-                      {STATUS_LABEL[selectedAnimal.reproStatus.status]}
+                      {selectedAnimal.reproStatus.inconsistency ? "Historico inconsistente" : STATUS_LABEL[selectedAnimal.reproStatus.status]}
                     </StatusBadge>
                     {selectedLifecyclePending ? (
                       <StatusBadge

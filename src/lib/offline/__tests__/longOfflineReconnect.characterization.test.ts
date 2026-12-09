@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   })),
   pullInitialData: vi.fn(async () => undefined),
   pullDataForFarm: vi.fn(async () => undefined),
+  flushPilotMetrics: vi.fn(async () => undefined),
 }));
 
 vi.mock("@/lib/supabase", () => ({
@@ -43,7 +44,7 @@ vi.mock("@/lib/reproduction/remoteSync", () => ({
 }));
 
 vi.mock("@/lib/telemetry/pilotMetrics", () => ({
-  flushPilotMetrics: vi.fn(async () => undefined),
+  flushPilotMetrics: mocks.flushPilotMetrics,
   trackPilotMetric: vi.fn(async () => undefined),
 }));
 
@@ -89,6 +90,14 @@ describe("F24.3B3 — long offline reconnect", () => {
       db.local_ownership.clear(),
     ]);
   });
+
+  it("preserva rejeições históricas durante o processamento automático", async () => {
+    const id = await db.queue_rejections.add({ client_tx_id:"historic-tx", client_op_id:"historic-op", fazenda_id:"farm-long-offline", table:"movement_v1", action:"INSERT", reason_code:"MOVEMENT_LOCATION_CONFLICT", reason_message:"historico", created_at:"2020-01-01T00:00:00.000Z" });
+    startSyncWorker();
+    await vi.waitFor(() => expect(mocks.flushPilotMetrics).toHaveBeenCalled(), { timeout: 12000, interval: 100 });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(await db.queue_rejections.get(id)).toMatchObject({ client_tx_id:"historic-tx", reason_code:"MOVEMENT_LOCATION_CONFLICT" });
+  }, 16000);
 
   it("reconecta dispositivo sem escrita e atualiza localização e histórico da fazenda ativa", async () => {
     startSyncWorker();

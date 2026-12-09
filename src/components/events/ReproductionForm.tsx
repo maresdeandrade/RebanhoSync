@@ -13,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { Label } from "@/components/ui/label";
-import { computeReproStatus } from "@/lib/reproduction/status";
+import { computeReproStatus, reproductiveCivilDate } from "@/lib/reproduction/status";
 import type { ReproEventJoined } from "@/lib/reproduction/selectors";
 import {
   Select,
@@ -43,6 +43,8 @@ export interface ReproductionCalfDraft {
 
 export interface ReproductionEventData {
   tipo: ReproTipoEnum;
+  dataOcorrencia?: string;
+  horaOcorrencia?: string;
   machoId: string | null;
   observacoes: string;
   resultadoDiagnostico?: string;
@@ -61,6 +63,7 @@ export interface ReproductionEventData {
 interface ReproductionFormProps {
   fazendaId: string;
   animalId?: string | null;
+  permiteDataOcorrencia?: boolean;
   data: ReproductionEventData;
   onChange: (data: ReproductionEventData) => void;
 }
@@ -101,6 +104,7 @@ function FormSection({
 export function ReproductionForm({
   fazendaId,
   animalId,
+  permiteDataOcorrencia = false,
   data,
   onChange,
 }: ReproductionFormProps) {
@@ -219,11 +223,23 @@ export function ReproductionForm({
 
   const isMachoRequired =
     data.tipo === "cobertura" || (data.tipo === "IA" && !data.loteSemen);
-  const today = new Date().toISOString().split("T")[0];
+  const now = new Date();
+  const today = reproductiveCivilDate(now);
 
   return (
     <div className="space-y-4">
       <FormSection title="Contexto do registro">
+        {permiteDataOcorrencia && (data.tipo === "cobertura" || data.tipo === "IA" || data.tipo === "diagnostico") && <div className="space-y-2">
+          <Label htmlFor="repro-data-ocorrencia">Data do manejo</Label>
+          <Input id="repro-data-ocorrencia" type="date" max={today}
+            value={data.dataOcorrencia ?? today}
+            onChange={(event) => onChange({ ...data, dataOcorrencia: event.target.value,
+              ...(data.tipo === "cobertura" || data.tipo === "IA" ? { dataPrevistaParto: undefined } : {}) })} />
+          <Label htmlFor="repro-hora-ocorrencia">Horário do manejo</Label>
+          <Input id="repro-hora-ocorrencia" type="time" value={data.horaOcorrencia ?? ""}
+            onChange={(event) => updateField("horaOcorrencia", event.target.value)} />
+          <p className="text-sm text-muted-foreground">Informe o horário conhecido para manejo em data anterior.</p>
+        </div>}
         <div className="grid gap-4 md:grid-cols-2">
           <div className="space-y-2">
             <Label className="mb-3 block">Estagio do Ciclo</Label>
@@ -255,17 +271,12 @@ export function ReproductionForm({
                             "bg-emerald-600 hover:bg-emerald-700",
                         )}
                         onClick={() => {
-                          const dpp = new Date(
-                            Date.now() + 283 * 24 * 60 * 60 * 1000,
-                          )
-                            .toISOString()
-                            .split("T")[0];
                           onChange({
                             ...data,
                             tipo: "cobertura",
                             episodeEventoId: null,
                             episodeLinkMethod: undefined,
-                            dataPrevistaParto: data.dataPrevistaParto || dpp,
+                            dataPrevistaParto: undefined,
                           });
                         }}
                       >
@@ -286,17 +297,12 @@ export function ReproductionForm({
                             "bg-emerald-600 hover:bg-emerald-700",
                         )}
                         onClick={() => {
-                          const dpp = new Date(
-                            Date.now() + 283 * 24 * 60 * 60 * 1000,
-                          )
-                            .toISOString()
-                            .split("T")[0];
                           onChange({
                             ...data,
                             tipo: "IA",
                             episodeEventoId: null,
                             episodeLinkMethod: undefined,
-                            dataPrevistaParto: data.dataPrevistaParto || dpp,
+                            dataPrevistaParto: undefined,
                           });
                         }}
                       >
@@ -340,6 +346,7 @@ export function ReproductionForm({
                         onChange({
                           ...data,
                           tipo: "parto",
+                          dataOcorrencia: undefined,
                           episodeEventoId: null,
                           episodeLinkMethod: "auto_last_open_service",
                         });
@@ -364,6 +371,7 @@ export function ReproductionForm({
                       onChange({
                         ...data,
                         tipo: "aborto",
+                        dataOcorrencia: undefined,
                         episodeEventoId: null,
                         episodeLinkMethod: "auto_last_open_service",
                       });
@@ -381,9 +389,7 @@ export function ReproductionForm({
             {(data.tipo === "cobertura" || data.tipo === "IA") && (
               <div className="mt-3 rounded border border-emerald-100 bg-emerald-50 p-3 text-sm text-emerald-900">
                 <strong>Data Provavel de Parto (DPP):</strong>{" "}
-                {data.dataPrevistaParto
-                  ? new Date(data.dataPrevistaParto).toLocaleDateString("pt-BR")
-                  : "Calculando..."}{" "}
+                {new Date(Date.parse(`${data.dataOcorrencia || today}T12:00:00Z`) + 283 * 86_400_000).toLocaleDateString("pt-BR", { timeZone: "UTC" })}{" "}
                 (projetada 283 dias)
               </div>
             )}
@@ -495,7 +501,7 @@ export function ReproductionForm({
           <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <Label>Resultado</Label>
-              <div className="grid grid-cols-3 gap-2" id="repro-resultado">
+              <div className="grid grid-cols-2 gap-2" id="repro-resultado">
                 <Button
                   type="button"
                   variant={data.resultadoDiagnostico === "positivo" ? "default" : "outline"}
@@ -512,15 +518,8 @@ export function ReproductionForm({
                 >
                   Negativo
                 </Button>
-                <Button
-                  type="button"
-                  variant={!data.resultadoDiagnostico || data.resultadoDiagnostico === "inconclusivo" ? "default" : "outline"}
-                  className="h-12 text-sm rounded-xl border-2"
-                  onClick={() => updateField("resultadoDiagnostico", "inconclusivo")}
-                >
-                  Inconclusivo
-                </Button>
               </div>
+              <p className="text-sm text-muted-foreground">O resultado inconclusivo ainda não está disponível para registro.</p>
             </div>
 
             {data.resultadoDiagnostico === "positivo" ? (

@@ -657,6 +657,10 @@ export interface Operation {
   death_state?: { animal_id: string; event_id: string };
   command_digest?: string;
   movement_result?: SyncOperationResult;
+  reproduction_result?: SyncOperationResult;
+  reproduction_predecessors?: { client_tx_id: string; client_op_id: string; event_id: string }[];
+  reproduction_legacy?: boolean;
+  reproduction_local_agendas?: { agenda: SanitarioAgendaLocalV2; animal: SanitarioAgendaAnimalLocalV2; queueOp: Omit<Operation, "reproduction_local_agendas"> | null }[];
   movement_effective_result?: string;
   movement_effective_decision?: Record<string, unknown>;
   /** Canonical sanitario_v2 identity returned by sync-batch. */
@@ -2043,6 +2047,7 @@ export interface SyncOperationResult {
 }
 
 export interface SyncOperationAuditResult extends SyncOperationResult {
+  reproduction_legacy_confirmed?: boolean;
   movement_effective_result?: string;
   movement_effective_decision?: Record<string, unknown>;
   matched: boolean;

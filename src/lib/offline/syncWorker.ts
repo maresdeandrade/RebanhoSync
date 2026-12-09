@@ -13,6 +13,9 @@ import {
 } from "./syncDiagnostics";
 import { isMovementOperation } from "./movement";
 import { isLotPastureOperation } from "./lotPastureMovement";
+import { assessReproductionPredecessors, isReproductionCommandOperation, selectReproductionReadyOps } from "./reproductionCommand";
+import { recordReproductionResults, reconcileReproductionForFarm } from "./reproductionReconciliation";
+import { recoverLegacyReproductionGesture } from "./reproductionLegacyRecovery";
 import { recordLotPastureResults, reconcileLotPastureForFarm } from "./lotPastureReconciliation";
 import {
   recordMovementResults,
@@ -71,7 +74,6 @@ import {
   listReconciliationObligations,
   upsertReconciliationObligations,
 } from "./reconciliationObligations";
-import { purgeRejections } from "./rejections";
 import {
   flushPilotMetrics,
   trackPilotMetric,
@@ -477,10 +479,6 @@ function deriveSanitarioV2CutoverRequired(
   });
 }
 
-// Auto-purge: run at most once every 6 hours, persisted across reloads
-const PURGE_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const PURGE_LS_KEY = "rebanhosync:lastRejectionPurgeAt";
-
 interface SyncBatchResponse {
   results: SyncOperationResult[];
 }
@@ -561,9 +559,6 @@ export const startSyncWorker = () => {
       } catch (e) {
         console.warn("[sync-worker] telemetry flush error", e);
       }
-
-      // Auto-purge old rejections (>7d) at most once per 6h
-      await tryPurgeOldRejections();
 
       // F24.2C3B: drena obrigacoes de reconciliacao apos o processamento da
       // fila de escrita, sem bloquear push novo.
@@ -714,6 +709,9 @@ async function executeReconciliationForScope(
       return;
     case "lot-pasture-v1":
       await reconcileLotPastureForFarm(fazendaId);
+      return;
+    case "reproduction-v1":
+      await reconcileReproductionForFarm(fazendaId);
       return;
     case "lot-pasture-current":
       await pullDataForFarm(fazendaId, ["lotes", "pasto_ocupacoes", "eventos", "eventos_movimentacao"], {
@@ -895,29 +893,6 @@ async function wakeUpDurableSyncWork() {
     await upsertReconciliationObligations([{ fazendaId: farm, scope: "lot-pasture-current" }]);
     lotPastureRefreshScheduledAt.set(farm, Date.now());
     await drainReconciliationObligations(farm);
-  }
-}
-
-async function tryPurgeOldRejections() {
-  try {
-    // Guard: skip in environments without localStorage (SSR, some workers)
-    if (typeof localStorage === "undefined") return;
-
-    const lastPurge = Number(localStorage.getItem(PURGE_LS_KEY) || "0");
-    if (Date.now() - lastPurge < PURGE_INTERVAL_MS) return;
-
-    const result = await purgeRejections({ olderThanDays: 7 });
-
-    localStorage.setItem(PURGE_LS_KEY, String(Date.now()));
-
-    if (import.meta.env.DEV && result.deletedCount > 0) {
-      console.debug(
-        `[sync-worker] Purged ${result.deletedCount} old rejection(s)`,
-      );
-    }
-  } catch (e: unknown) {
-    const error = e instanceof Error ? e : new Error(String(e));
-    console.warn("[sync-worker] Auto-purge failed (non-fatal):", error.message);
   }
 }
 
@@ -2083,6 +2058,15 @@ export function mapOperationForSync(
     };
   }
   if (op.death_cancel) return mapDeathCancellationForSync(op, fazendaId);
+  if (isReproductionCommandOperation(op)) {
+    if (op.record.fazenda_id !== fazendaId || op.record.client_op_id !== op.client_op_id || op.record.client_tx_id !== op.client_tx_id ||
+        op.record.event?.fazenda_id !== fazendaId || op.record.detail?.fazenda_id !== fazendaId ||
+        op.record.event?.client_tx_id !== op.client_tx_id || op.record.detail?.client_tx_id !== op.client_tx_id ||
+        op.record.event?.client_op_id !== op.client_op_id || op.record.event?.id !== op.record.detail?.evento_id) {
+      throw new Error("REPRODUCTION_QUEUED_IDENTITY_MISMATCH");
+    }
+    return { ...op.record };
+  }
   if (isLotPastureOperation(op)) {
     if (op.record.fazenda_id !== fazendaId || op.record.client_op_id !== op.client_op_id || op.record.client_tx_id !== op.client_tx_id) {
       throw new Error("LOT_PASTURE_QUEUED_IDENTITY_MISMATCH");
@@ -2426,6 +2410,21 @@ export async function processGesture(gesture: Gesture) {
       .where("client_tx_id")
       .equals(gesture.client_tx_id)
       .toArray();
+    const legacyReproduction = queuedOps.filter(op => op.table === "eventos_reproducao" || (op.table === "eventos" && op.record?.dominio === "reproducao"));
+    if (legacyReproduction.length) {
+      try {
+        const { session } = await getValidSession();
+        await revalidateRecoveredFarmForSync(session, gesture.fazenda_id);
+        if (await recoverLegacyReproductionGesture(gesture)) return;
+      } catch {
+        // Preserve the original queue whenever auth or the remote observation is unavailable.
+      }
+      await db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+        for (const op of legacyReproduction) await db.queue_ops.update(op.client_op_id, { sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
+        await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
+      });
+      return;
+    }
     if (queuedOps.some((op) => op.sanitary_receipt)) {
       // Restart after receipt installation does not need another remote write.
       // Other domains and terminal siblings retain their exact queued state.
@@ -2453,9 +2452,9 @@ export async function processGesture(gesture: Gesture) {
       );
       return;
     }
-    const readyOps = queuedOps.filter(
+    const readyOps = selectReproductionReadyOps(queuedOps, queuedOps.filter(
       (op) => op.sync_state !== "REJECTED" && isOperationReadyForSync(op),
-    );
+    ));
     await recordGestureDiagnostic(gesture.client_tx_id, gesture.fazenda_id, {
       client_op_ids: readyOps.map((op) => op.client_op_id),
     });
@@ -2467,7 +2466,7 @@ export async function processGesture(gesture: Gesture) {
       const hasBlockedDependency = queuedOps.some(
         (op) => op.sync_state === "BLOCKED_DEPENDENCY",
       );
-      if (queuedOps.some(op => isMovementOperation(op) || isLotPastureOperation(op))) {
+      if (queuedOps.some(op => isMovementOperation(op) || isLotPastureOperation(op) || isReproductionCommandOperation(op))) {
         await db.queue_gestures.update(gesture.client_tx_id, {
           status: "PENDING",
           completed_at: undefined,
@@ -2529,6 +2528,13 @@ export async function processGesture(gesture: Gesture) {
     }
 
     let ops = sortOpsForSync(readyOps);
+    for (const op of ops.filter(isReproductionCommandOperation)) {
+      const predecessor = await assessReproductionPredecessors(op);
+      if (predecessor !== "READY") {
+        await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: predecessor === "WAIT" ? "REPRODUCTION_PREDECESSOR_PENDING" : "REPRODUCTION_PREDECESSOR_REVIEW_REQUIRED" });
+        return;
+      }
+    }
     if (
       ops.some(
         (op) =>
@@ -2666,6 +2672,12 @@ export async function processGesture(gesture: Gesture) {
             result_received_at: new Date().toISOString(),
           },
         );
+      }
+      const reproductionOps = ops.filter(isReproductionCommandOperation);
+      if (reproductionOps.length) {
+        await recordReproductionResults(gesture, reproductionOps, result.results);
+        await drainReconciliationObligations(gesture.fazenda_id);
+        return;
       }
       const movementOps = ops.filter(isMovementOperation);
       if (movementOps.length) {

@@ -25,6 +25,55 @@ const createEvent = (
 });
 
 describe("Repro Status Calculation", () => {
+  it("não ordena por horário convencional fatos de precisão diária sem vínculo", () => {
+    const one = { ...createEvent('2026-01-10T15:00:00Z', 'IA', {}, 'day-service'), payload: { occurrence_precision: 'day', occurrence_date: '2026-01-10' } };
+    const two = createEvent('2026-01-10T18:00:00Z', 'cobertura', {}, 'instant-service');
+    expect(rebuildReproductiveProjection([one, two]).inconsistency).toBe('AMBIGUOUS_EVENT_ORDER');
+  });
+  it("respeita vínculo causal para fatos de precisão diária no mesmo dia", () => {
+    const service = { ...createEvent('2026-01-10T15:00:00Z', 'IA', {}, 'day-service'), payload: { occurrence_precision: 'day', occurrence_date: '2026-01-10' } };
+    const diagnostic = createEvent('2026-01-10T12:00:00Z', 'diagnostico', { schema_version: 1, resultado: 'positivo', episode_evento_id: 'day-service' }, 'diag');
+    expect(rebuildReproductiveProjection([diagnostic, service])).toMatchObject({ status: 'PRENHA', inconsistency: null, currentEpisodeId: 'day-service' });
+  });
+  it("usa vínculo causal quando diagnóstico e serviço têm o mesmo instante", () => {
+    const service = createEvent('2026-01-10T12:00:00Z', 'IA', {}, 'z-service');
+    const diagnosis = createEvent('2026-01-10T12:00:00Z', 'diagnostico', { schema_version: 1, resultado: 'positivo', episode_evento_id: 'z-service' }, 'a-diagnosis');
+    for (const events of [[service, diagnosis], [diagnosis, service]]) {
+      expect(rebuildReproductiveProjection(events)).toMatchObject({ status: 'PRENHA', currentEpisodeId: 'z-service', inconsistency: null });
+    }
+  });
+  it("usa a data civil de São Paulo para a previsão após serviço perto da meia-noite", () => {
+    const service = createEvent('2026-03-01T02:30:00.000Z', 'IA', {}, 'service');
+    const diagnosis = createEvent('2026-04-14T12:00:00.000Z', 'diagnostico', { schema_version: 1, resultado: 'positivo', episode_evento_id: 'service' });
+    expect(rebuildReproductiveProjection([service, diagnosis]).dpp).toBe('2026-12-08');
+  });
+  it("sinaliza empate sem relação causal em vez de usar UUID como cronologia", () => {
+    const one = createEvent('2026-01-10T12:00:00Z', 'IA', {}, 'a');
+    const two = createEvent('2026-01-10T12:00:00Z', 'cobertura', {}, 'z');
+    for (const events of [[one, two], [two, one]]) {
+      expect(rebuildReproductiveProjection(events)).toMatchObject({ inconsistency: 'AMBIGUOUS_EVENT_ORDER', definingEventId: null });
+    }
+  });
+  it("compara ocorrências pelo instante mesmo com offsets diferentes", () => {
+    const service = createEvent('2026-01-10T09:00:00-03:00', 'IA', {}, 'service-offset');
+    const diagnosis = createEvent('2026-01-10T11:00:00Z', 'diagnostico', { schema_version: 1, resultado: 'positivo', episode_evento_id: 'service-offset' }, 'diag-offset');
+    expect(rebuildReproductiveProjection([service, diagnosis]).inconsistency).toBe('EPISODE_AFTER_DIAGNOSIS');
+  });
+  it("não trata microssegundos distintos como empate causal", () => {
+    const service = createEvent('2026-01-10T12:00:00.000200Z', 'IA', {}, 'service-micro');
+    const diagnosis = createEvent('2026-01-10T12:00:00.000100Z', 'diagnostico', { schema_version: 1, resultado: 'positivo', episode_evento_id: 'service-micro' }, 'diag-micro');
+    expect(rebuildReproductiveProjection([service, diagnosis]).inconsistency).toBe('EPISODE_AFTER_DIAGNOSIS');
+  });
+  it("preserva prenhez confirmada e sinaliza serviço posterior sem encerramento factual", () => {
+    const history = [
+      createEvent('2025-01-01T12:00:00Z', 'IA', {}, 'service-old'),
+      createEvent('2025-02-01T12:00:00Z', 'diagnostico', { schema_version: 1, resultado: 'positivo', episode_evento_id: 'service-old' }, 'diag-old'),
+      createEvent('2026-02-01T12:00:00Z', 'cobertura', {}, 'service-new'),
+    ];
+    for (const events of [history, [...history].reverse()]) {
+      expect(rebuildReproductiveProjection(events)).toMatchObject({ status: 'PRENHA', currentEpisodeId: 'service-old', inconsistency: 'SERVICE_DURING_PREGNANCY' });
+    }
+  });
   it("should return VAZIA for empty history", () => {
     const status = computeReproStatus([]);
     expect(status.status).toBe('VAZIA');

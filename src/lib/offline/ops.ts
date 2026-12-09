@@ -4,6 +4,7 @@ import { getClientId } from "./clientIdentity";
 export { getClientId } from "./clientIdentity";
 import { prepareMovementIntents } from "./movement";
 import { prepareLotPastureIntent } from "./lotPastureMovement";
+import { buildReproductionCommandOperation } from "./reproductionCommand";
 import { draftVersions, packDraftVersions } from "./animalEditDrafts";
 import type {
   Animal,
@@ -588,6 +589,14 @@ export const createGesture = async (
       : ops),
     ...sanitarioAgendaV2.flatMap(({ queueOp }) => (queueOp ? [queueOp] : [])),
   ];
+  if (ops.some(op => op.table === "eventos" && op.action === "INSERT" && op.record?.dominio === "reproducao")) {
+    const reproductionCommand = buildReproductionCommandOperation(ops, fazenda_id);
+    reproductionCommand.reproduction_local_agendas = sanitarioAgendaV2.map(({ agenda, animal, queueOp }) => ({ agenda, animal, queueOp }));
+    const detail = ops.find(op => op.table === "eventos_reproducao" && op.action === "INSERT" && op.record?.evento_id === reproductionCommand.record.event.id)!;
+    const replacement = queueOps.flatMap(op => op.client_op_id === reproductionCommand.client_op_id ? [reproductionCommand] : op.client_op_id === detail.client_op_id ? [] : [op]);
+    queueOps.splice(0, queueOps.length, ...replacement);
+    queueOps.forEach((op, index) => { op.op_order = index; });
+  }
   if (movement) {
     const remaining = queueOps.filter(op => !op.movement_group);
     queueOps.splice(0, queueOps.length, ...remaining, ...movement.prepared);
@@ -679,6 +688,25 @@ export const createGesture = async (
         validateContext();
         await db.queue_gestures.add(gesture);
         transactionStage = "write-operations";
+        const reproductionCommand = queueOps.find(op => op.table === "reproduction_v1");
+        if (reproductionCommand) {
+          const pending = (await db.queue_ops.toArray()).filter(op => op.record?.fazenda_id === fazenda_id);
+          const predecessors = new Map<string, { client_tx_id: string; client_op_id: string; event_id: string }>();
+          for (const previous of pending) {
+            if (previous.table === "reproduction_v1" && previous.record?.event?.animal_id === reproductionCommand.record.event.animal_id) {
+              const id = String(previous.record.event.id);
+              predecessors.set(`${previous.client_tx_id}:${id}`, { client_tx_id: previous.client_tx_id, client_op_id: previous.client_op_id, event_id: id });
+            } else if (previous.table === "eventos" && previous.record?.dominio === "reproducao" && previous.record?.animal_id === reproductionCommand.record.event.animal_id && typeof previous.record.id === "string") {
+              predecessors.set(`${previous.client_tx_id}:${previous.record.id}`, { client_tx_id: previous.client_tx_id, client_op_id: previous.client_op_id, event_id: previous.record.id });
+            } else if (previous.table === "eventos_reproducao" && typeof previous.record?.evento_id === "string") {
+              const legacyEvent = await db.event_eventos.get(previous.record.evento_id);
+              if (!legacyEvent || legacyEvent.fazenda_id !== fazenda_id || legacyEvent.client_tx_id !== previous.client_tx_id) throw new Error("REPRODUCTION_LEGACY_DEPENDENCY_UNKNOWN");
+              const key = `${previous.client_tx_id}:${legacyEvent.id}`;
+              if (legacyEvent.animal_id === reproductionCommand.record.event.animal_id && !predecessors.has(key)) predecessors.set(key, { client_tx_id: previous.client_tx_id, client_op_id: previous.client_op_id, event_id: legacyEvent.id });
+            }
+          }
+          reproductionCommand.reproduction_predecessors = [...predecessors.values()];
+        }
         await db.queue_ops.bulkAdd(queueOps);
 
         transactionStage = "apply-local-operation";
