@@ -788,7 +788,10 @@ it("separa Agenda manual antiga pelos Eventos sem confrontar a DPP cadastral do 
   }));
   const current = source({
     animals: [animal("matrix", { payload: { taxonomy_facts: { schema_version: 1, prenhez_confirmada: true, data_prevista_parto: "2027-08-10" } } })],
-    reproductiveEvents: [...reproduction(), ...nextEvents],
+    reproductiveEvents: [...reproduction(), {
+      id: "loss", animal_id: "matrix", fazenda_id: "farm", occurred_at: "2026-08-01", deleted_at: null,
+      details: { tipo: "aborto", payload: { schema_version: 1, episode_evento_id: "service" } },
+    }, ...nextEvents],
   });
   const row = buildSanitaryProtocolWindowV2({ source: current, protocolId: protocol.id, itemId: item.id, evaluatedAt: "2027-07-04" })!.rows[0];
   const previous = { id: "manual-old", fazenda_id: "farm", data_programada: "2026-07-04", metadata: {} } as never;
