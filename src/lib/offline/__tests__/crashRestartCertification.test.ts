@@ -334,6 +334,7 @@ describe("F24.3C — crash/restart certification", () => {
       factual: ["tx-factual-a", "op-factual-a"],
       finance: ["tx-finance-a", "op-finance-a"],
       reproduction: ["tx-reproduction-b", "op-reproduction-b"],
+      otherFarm: ["tx-factual-b", "op-factual-b"],
     } as const;
     await createGesture(
       farmA,
@@ -365,6 +366,11 @@ describe("F24.3C — crash/restart certification", () => {
         clientOpIds: [ids.reproduction[1]],
       },
     );
+    await createGesture(
+      farmB,
+      [{ table: "eventos", action: "INSERT", record: { id: "evento-b" } }],
+      { clientTxId: ids.otherFarm[0], clientOpIds: [ids.otherFarm[1]] },
+    );
     const fetchMock = vi
       .fn()
       .mockImplementationOnce(async (_input, init) =>
@@ -381,6 +387,7 @@ describe("F24.3C — crash/restart certification", () => {
       ids.factual[0],
       ids.finance[0],
       ids.reproduction[0],
+      ids.otherFarm[0],
     ]) {
       await processGesture((await db.queue_gestures.get(clientTxId))!);
     }
@@ -402,6 +409,18 @@ describe("F24.3C — crash/restart certification", () => {
     });
     expect(await db.queue_gestures.get(ids.reproduction[0])).toMatchObject({
       client_tx_id: ids.reproduction[0],
+      fazenda_id: farmB,
+      status: "PENDING",
+      last_error: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED",
+    });
+    expect(await db.queue_ops.get(ids.reproduction[1])).toMatchObject({
+      client_tx_id: ids.reproduction[0],
+      client_op_id: ids.reproduction[1],
+      sync_state: "BLOCKED_DEPENDENCY",
+      blocked_reason: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED",
+    });
+    expect(await db.queue_gestures.get(ids.otherFarm[0])).toMatchObject({
+      client_tx_id: ids.otherFarm[0],
       fazenda_id: farmB,
       status: "DONE",
     });
