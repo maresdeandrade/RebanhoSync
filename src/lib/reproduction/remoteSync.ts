@@ -5,6 +5,7 @@ import type { PullCursor, ReproTipoEnum } from "@/lib/offline/types";
 import { supabase } from "@/lib/supabase";
 import {
   rebuildReproductiveProjection,
+  reproductiveEpisodeAfter,
   type ReproductiveProjectionEvent,
 } from "@/lib/reproduction/status";
 
@@ -141,6 +142,9 @@ async function getPendingReproductionIds(ignoreClientTxId?: string) {
   const agendaIds = new Set<string>();
   for (const operation of operations) {
     if (operation.client_tx_id === ignoreClientTxId) continue;
+    if (operation.table === "reproduction_v1" && isRecord(operation.record?.event) && typeof operation.record.event.id === "string") {
+      eventIds.add(operation.record.event.id);
+    }
     if (operation.table === "eventos" && operation.record?.dominio === "reproducao") {
       if (typeof operation.record.id === "string") {
         eventIds.add(operation.record.id);
@@ -206,7 +210,10 @@ function assertRemoteBatch(
       episode.fazenda_id !== fazendaId ||
       episode.animal_id !== event.animal_id ||
       (episodeDetail.tipo !== "cobertura" && episodeDetail.tipo !== "IA") ||
-      String(episode.occurred_at) > String(event.occurred_at)
+      reproductiveEpisodeAfter(
+        { occurred_at: String(episode.occurred_at), payload: isRecord(episode.payload) ? episode.payload : undefined },
+        { occurred_at: String(event.occurred_at), payload: isRecord(event.payload) ? event.payload : undefined },
+      )
     ) {
       throw new Error("REPRO_PULL_EPISODE_CONTRACT_INVALID");
     }

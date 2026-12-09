@@ -1,5 +1,6 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { executeLotPastureV1, isLotPastureV1Operation } from "./lot-pasture-v1.ts";
+import { executeReproductionCommandV1, isReproductionCommandV1 } from "./reproduction-command-v1.ts";
 import { executeProtocolAdoptionV1, isProtocolAdoptionV1 } from "./protocol-adoption-v1.ts";
 import {
   buildInternalErrorResult,
@@ -394,6 +395,10 @@ Deno.serve(async (req: Request) => {
                 actorUserId: user_id, fazendaId: fazenda_id, clientId: client_id, clientTxId: client_tx_id,
               })
             : { op_id: rawOp.client_op_id, status: "RETRYABLE", retryable: true, reason_code: "OBITO_AGENDA_SERVICE_UNAVAILABLE" });
+          continue;
+        }
+        if (isReproductionCommandV1(rawOp)) {
+          results.push(await executeReproductionCommandV1(supabase, rawOp, { fazendaId: fazenda_id, clientTxId: client_tx_id }));
           continue;
         }
         if (isLotPastureV1Operation(rawOp)) {
@@ -1340,7 +1345,7 @@ Deno.serve(async (req: Request) => {
               loadRemoteEvent: async (trustedFazendaId, eventId) => {
                 const { data, error } = await supabase
                   .from("eventos")
-                  .select("id, fazenda_id, dominio, animal_id, occurred_at")
+                  .select("id, fazenda_id, dominio, animal_id, occurred_at, payload")
                   .eq("id", eventId)
                   .eq("fazenda_id", trustedFazendaId)
                   .maybeSingle();
@@ -1366,7 +1371,7 @@ Deno.serve(async (req: Request) => {
               ? await supabase
                   .from("eventos")
                   .select(
-                    "id, fazenda_id, animal_id, occurred_at, eventos_reproducao(tipo)",
+                    "id, fazenda_id, animal_id, occurred_at, payload, eventos_reproducao(tipo)",
                   )
                   .eq("id", episodeId)
                   .eq("fazenda_id", fazenda_id)

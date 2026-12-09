@@ -2,6 +2,7 @@ export type ReconciliationScope =
   | "movement-v1"
   | "lot-pasture-v1"
   | "lot-pasture-current"
+  | "reproduction-v1"
   | "factual"
   | "sanitario-v2"
   | "agenda-v2"

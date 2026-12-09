@@ -275,6 +275,9 @@ async function getPendingFactualEventIds(
           !reconciled.has(operation.client_op_id),
       )
       .flatMap((operation) => {
+        if (operation.table === "reproduction_v1" && typeof operation.record?.event?.id === "string") {
+          return [operation.record.event.id];
+        }
         if (operation.table === "movement_v1" || operation.table === "movement_lot_pasture_v1") {
           return [String(operation.record.event_id)];
         }

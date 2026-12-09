@@ -109,6 +109,21 @@ function createEvent(
 }
 
 describe("buildReproductionDashboard", () => {
+  it("apresenta a necessidade de avaliação sem afirmar aptidão de fêmea sem fatos", () => {
+    const animal = createAnimal("young", "JOVEM", null);
+    animal.data_nascimento = "2026-03-15";
+    const dashboard = buildReproductionDashboard({ animals: [animal], lotes: [], events: [] });
+    expect(dashboard.animals[0].nextActionLabel).toBe("Avaliar para cobertura / IA");
+    expect(dashboard.agenda[0].title).toBe("Avaliar para cobertura / IA");
+  });
+  it("não conta como estado confirmado histórico com eventos simultâneos sem ordem", () => {
+    const animal = createAnimal("matrix", "MATRIZ", null);
+    const events = [createEvent("matrix", "2026-01-10T12:00:00Z", "IA"), createEvent("matrix", "2026-01-10T12:00:00Z", "cobertura")];
+    const dashboard = buildReproductionDashboard({ animals: [animal], lotes: [], events });
+    expect(dashboard.animals[0].nextActionLabel).toBe("Revisar histórico reprodutivo");
+    expect(dashboard.totals.servidas).toBe(0);
+    expect(dashboard.totals.abertas).toBe(0);
+  });
   it("organizes females by cycle stage and highlights pending actions", () => {
     const now = new Date();
     const animals = [

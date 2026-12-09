@@ -25,9 +25,10 @@ const realDocker = async args => {
 
 export async function withDisposableC02({ scope, run, docker = realDocker,
   artifactDir = mkdtempSync(path.join(tmpdir(), "rebanhosync-c02-run-")),
-  signal, readinessMs = 90000, runId = randomUUID() }) {
+  signal, readinessMs = 90000, runId = randomUUID(), enableCron = false, cronDatabase = null }) {
   assert(["p11", "f6"].includes(scope), "C02_SCOPE_REQUIRED");
   assert.equal(typeof run, "function", "C02_HARNESS_REQUIRED");
+  assert(cronDatabase === null || /^[a-z][a-z0-9_]*$/.test(cronDatabase), "C02_CRON_DATABASE_INVALID");
   signal?.throwIfAborted();
   assert.match(runId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, "C02_INVALID_RUN_ID");
   const name = `rebanhosync-c02-${scope}-sql-${BigInt(`0x${runId.replaceAll("-", "")}`)}`;
@@ -42,7 +43,8 @@ export async function withDisposableC02({ scope, run, docker = realDocker,
       "--name", name, "--label", `${ownerLabel}=${runId}`, "--cidfile", cidfile,
       "--publish", "127.0.0.1::5432", "--env", `POSTGRES_DB=rebanhosync_c02_${scope}`,
       "--env", "POSTGRES_HOST_AUTH_METHOD=trust", "--env", "PGDATA=/var/lib/postgresql/c02-data",
-      image, "postgres", "-D", "/var/lib/postgresql/c02-data", "-c", "listen_addresses=*"])).trim();
+      image, "postgres", "-D", "/var/lib/postgresql/c02-data", "-c", "listen_addresses=*",
+      ...(enableCron ? ["-c", "shared_preload_libraries=pg_cron", "-c", `cron.database_name=${cronDatabase ?? `rebanhosync_c02_${scope}`}`, "-c", "cron.launch_active_jobs=off"] : [])])).trim();
     assert(idPattern.test(id), "C02_INVALID_CONTAINER_ID");
     record.container = id;
     record.status = "created";
@@ -108,7 +110,7 @@ export async function withDisposableC02({ scope, run, docker = realDocker,
   return value;
 }
 
-export async function withManagedC02({ scope, run, artifactDir = mkdtempSync(path.join(tmpdir(), "rebanhosync-c02-run-")), signal }) {
+export async function withManagedC02({ scope, run, artifactDir = mkdtempSync(path.join(tmpdir(), "rebanhosync-c02-run-")), signal, enableCron = false, cronDatabase = null }) {
   console.log(`C02 lifecycle diagnostics: ${artifactDir}`);
   const cleanEnv = { ...process.env }; delete cleanEnv.DOCKER_HOST; delete cleanEnv.DOCKER_CONTEXT;
   const raw = args => execFileSync("docker", args, { encoding:"utf8", stdio:["ignore","pipe","pipe"], timeout:30000, env:cleanEnv }).trim();
@@ -137,7 +139,7 @@ export async function withManagedC02({ scope, run, artifactDir = mkdtempSync(pat
   };
   let failure, value;
   try {
-    value = await withDisposableC02({ scope, signal, artifactDir, docker, runId, run: async context => {
+    value = await withDisposableC02({ scope, signal, artifactDir, docker, runId, enableCron, cronDatabase, run: async context => {
       owner.dependency(1);
       let finished = false;
       try {

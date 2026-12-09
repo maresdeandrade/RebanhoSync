@@ -4,10 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   pullReproductionDiagnosisState: vi.fn(async () => undefined),
+  snapshot: null as unknown,
 }));
 
 vi.mock("@/lib/supabase", () => ({
   supabase: {
+    rpc: vi.fn(async () => ({ data: mocks.snapshot, error: null })),
     auth: {
       getSession: vi.fn(async () => ({
         data: {
@@ -45,8 +47,17 @@ import { db } from "../db";
 import { seedLocalOwner } from "./ownershipTestFixture";
 import { createGesture } from "../ops";
 import { processGesture } from "../syncWorker";
+import { supabase } from "@/lib/supabase";
 
 describe("reproduction diagnosis sync worker", () => {
+  async function appliedCommand(txId: string) {
+    const op = (await db.queue_ops.where("client_tx_id").equals(txId).toArray()).find(item => item.table === "reproduction_v1")!;
+    const identity = { fazenda_id:"farm-1", client_tx_id:txId, client_op_id:op.client_op_id, event_id:op.record.event.id };
+    const receipt = { ...identity, status:"APPLIED" };
+    const {domain: _domain, command: _command, ...command} = op.record;
+    mocks.snapshot = { fazenda_id:"farm-1", animal:{id:"cow-1",fazenda_id:"farm-1"}, evento:op.record.event, detalhe:op.record.detail, recibo:{command,receipt} };
+    return { op, identity, result:{op_id:op.client_op_id,status:"APPLIED",operation_identity:identity,canonical_result:receipt} };
+  }
   async function createReproductionGesture(
     tipo: "diagnostico" | "parto" = "diagnostico",
   ) {
@@ -97,6 +108,8 @@ describe("reproduction diagnosis sync worker", () => {
     vi.stubGlobal("fetch", vi.fn());
     await db.queue_ops.clear();
     await db.queue_gestures.clear();
+    await db.sync_reconcile_obligations.clear();
+    await db.queue_rejections.clear();
     await db.event_eventos_reproducao.clear();
     await db.event_eventos.clear();
     await db.state_animais.clear();
@@ -116,52 +129,34 @@ describe("reproduction diagnosis sync worker", () => {
     await db.ops_sanitario_agenda_v2.clear();
   });
 
-  it("pulls and reconciles diagnosis after event and detail are applied", async () => {
+  it("reconciles the diagnosis from an authenticated atomic snapshot", async () => {
     const txId = await createReproductionGesture();
-    const ops = await db.queue_ops
-      .where("client_tx_id")
-      .equals(txId)
-      .sortBy("op_order");
+    const { result } = await appliedCommand(txId);
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
-      results: ops.map((op) => ({
-        op_id: op.client_op_id,
-        status: "APPLIED",
-      })),
+      results: [result],
     }), { status: 200 }));
     const gesture = await db.queue_gestures.get(txId);
     if (!gesture) throw new Error("gesture not found");
 
     await processGesture(gesture);
 
-    expect(mocks.pullReproductionDiagnosisState).toHaveBeenCalledWith(
-      "farm-1",
-      { ignorePendingClientTxId: txId },
-    );
+    expect(supabase.rpc).toHaveBeenCalledWith("reproduction_reconciliation_snapshot_v1", expect.objectContaining({ p_farm:"farm-1" }));
     expect(await db.queue_gestures.get(txId)).toMatchObject({ status: "DONE" });
     expect(await db.queue_ops.where("client_tx_id").equals(txId).count()).toBe(0);
   });
 
-  it("pulls the expanded reproduction history after a birth is applied", async () => {
+  it("reconciles a birth from an authenticated atomic snapshot", async () => {
     const txId = await createReproductionGesture("parto");
-    const ops = await db.queue_ops
-      .where("client_tx_id")
-      .equals(txId)
-      .sortBy("op_order");
+    const { result } = await appliedCommand(txId);
     vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
-      results: ops.map((op) => ({
-        op_id: op.client_op_id,
-        status: "APPLIED",
-      })),
+      results: [result],
     }), { status: 200 }));
     const gesture = await db.queue_gestures.get(txId);
     if (!gesture) throw new Error("gesture not found");
 
     await processGesture(gesture);
 
-    expect(mocks.pullReproductionDiagnosisState).toHaveBeenCalledWith(
-      "farm-1",
-      { ignorePendingClientTxId: txId },
-    );
+    expect(supabase.rpc).toHaveBeenCalledWith("reproduction_reconciliation_snapshot_v1", expect.objectContaining({ p_farm:"farm-1" }));
     expect(await db.queue_gestures.get(txId)).toMatchObject({ status: "DONE" });
   });
 
@@ -185,6 +180,11 @@ describe("reproduction diagnosis sync worker", () => {
             observacoes: null,
             payload: {},
           },
+        },
+        {
+          table: "eventos_reproducao",
+          action: "INSERT",
+          record: { evento_id:"birth-mixed-worker", tipo:"parto", macho_id:null, payload:{schema_version:1,data_parto_real:"2026-03-01",numero_crias:1} },
         },
         {
           table: "animais",
@@ -242,13 +242,12 @@ describe("reproduction diagnosis sync worker", () => {
         enqueueSanitarioAgendaV2: true,
       },
     );
-    const ops = await db.queue_ops
-      .where("client_tx_id")
-      .equals(txId)
-      .sortBy("op_order");
-    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
-      results: ops.map((op) =>
-        op.table === "sanitario_v2"
+    const {result} = await appliedCommand(txId);
+    vi.mocked(fetch).mockImplementation(async (_input, init) => {
+      const sent = JSON.parse(String(init?.body)).ops;
+      return new Response(JSON.stringify({
+      results: sent.map((op: {domain?:string;client_op_id:string;domain_op_id?:string}) =>
+        op.domain === "reproduction_v1" ? result : op.domain === "sanitario_v2"
           ? {
               op_id: op.client_op_id,
               client_op_id: op.client_op_id,
@@ -262,36 +261,28 @@ describe("reproduction diagnosis sync worker", () => {
             }
           : { op_id: op.client_op_id, status: "APPLIED" },
       ),
-    }), { status: 200 }));
+    }), { status: 200 });
+    });
     const gesture = await db.queue_gestures.get(txId);
     if (!gesture) throw new Error("gesture not found");
 
     await processGesture(gesture);
+    expect(await db.queue_gestures.get(txId)).toMatchObject({ status: "PENDING" });
+    await processGesture((await db.queue_gestures.get(txId))!);
 
     expect(await db.queue_gestures.get(txId)).toMatchObject({ status: "DONE" });
     expect(await db.queue_ops.where("client_tx_id").equals(txId).count()).toBe(0);
   });
 
-  it("rolls back local fact when the detail is blocked by its dependency", async () => {
+  it("rolls back both local facts after an atomic rejection is observed", async () => {
     const txId = await createReproductionGesture();
     const ops = await db.queue_ops
       .where("client_tx_id")
       .equals(txId)
       .sortBy("op_order");
-    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({
-      results: [
-        {
-          op_id: ops[0].client_op_id,
-          status: "REJECTED",
-          reason_code: "EVENT_INVALID",
-        },
-        {
-          op_id: ops[1].client_op_id,
-          status: "BLOCKED_DEPENDENCY",
-          reason_code: "REPRODUCTION_EVENT_NOT_APPLIED",
-        },
-      ],
-    }), { status: 200 }));
+    const identity = { fazenda_id:"farm-1",client_tx_id:txId,client_op_id:ops[0].client_op_id,event_id:"diagnostico-worker" };
+    mocks.snapshot = { fazenda_id:"farm-1",animal:{id:"cow-1",fazenda_id:"farm-1"},evento:null,detalhe:null,recibo:null };
+    vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({results:[{op_id:ops[0].client_op_id,status:"REJECTED",reason_code:"EVENT_INVALID",operation_identity:identity}]}), { status:200 }));
     const gesture = await db.queue_gestures.get(txId);
     if (!gesture) throw new Error("gesture not found");
 
@@ -304,15 +295,12 @@ describe("reproduction diagnosis sync worker", () => {
     ).toBeUndefined();
     expect(
       await db.queue_ops.where("client_tx_id").equals(txId).toArray(),
-    ).toEqual([
-      expect.objectContaining({ sync_state: "REJECTED" }),
-      expect.objectContaining({ sync_state: "REJECTED" }),
-    ]);
-    expect(await db.queue_rejections.count()).toBe(2);
+    ).toEqual([]);
+    expect(await db.queue_rejections.count()).toBe(1);
     expect(mocks.pullReproductionDiagnosisState).not.toHaveBeenCalled();
   });
 
-  it("keeps a blocked detail retryable while its dependency is transient", async () => {
+  it("keeps both local facts and the atomic command after a transient failure", async () => {
     const txId = await createReproductionGesture();
     const ops = await db.queue_ops
       .where("client_tx_id")
@@ -325,12 +313,6 @@ describe("reproduction diagnosis sync worker", () => {
           status: "RETRYABLE",
           retryable: true,
           reason_code: "EVENT_TIMEOUT",
-        },
-        {
-          op_id: ops[1].client_op_id,
-          status: "BLOCKED_DEPENDENCY",
-          retryable: false,
-          reason_code: "REPRODUCTION_EVENT_NOT_APPLIED",
         },
       ],
     }), { status: 200 }));

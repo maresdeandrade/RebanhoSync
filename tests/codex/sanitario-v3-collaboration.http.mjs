@@ -2,7 +2,7 @@
 // New, task-owned HTTP stack only. No existing container, network or credential is adopted.
 // Run: node --test tests/codex/sanitario-v3-collaboration.http.mjs
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -49,7 +49,7 @@ const delay = ms => new Promise(r=>setTimeout(r,ms));
 const db = `${prefix}-db`, auth = `${prefix}-auth`, rest = `${prefix}-rest`, edge = `${prefix}-edge`, gateway = `${prefix}-gateway`;
 const sql = (input,user='postgres') => docker(['exec','-i',db,'psql','-XqAt','-U',user,'-d','postgres','-v','ON_ERROR_STOP=1'],{input});
 const create = (name,image,env={},extra=[],command=[]) => {
-  const id = docker(['create','--rm','--pull=never','--restart=no','--name',name,'--network',prefix,'--label',`${label}=${run}`,
+  const id = docker(['create',...(process.env.J11_HTTP_ONLY === '1' ? [] : ['--rm']),'--pull=never','--restart=no','--name',name,'--network',prefix,'--label',`${label}=${run}`,
     ...Object.keys(env).flatMap(k=>['--env',k]),...extra,image,...command],{env:{...process.env,...env}});
   docker(['start',id]);
   return id;
@@ -65,10 +65,32 @@ const port = name => {
 const ready = async (name,check) => {
   for(let i=0;i<120;i++) {
     const target={edge,auth,rest}[name];
-    if(target && JSON.parse(docker(['inspect',target]))[0].State.Status==='exited') throw Error(`HTTP_FIXTURE_EXITED:${name}`);
+    if(target && JSON.parse(docker(['inspect',target]))[0].State.Status==='exited') {
+      const logs = process.env.J11_HTTP_ONLY === '1' ? spawnSync('docker',['--host',local.endpoint,'logs','--tail','25',target],{encoding:'utf8',env:cleanDockerEnv(process.env)}) : null;
+      const diagnostic = `${logs?.stdout ?? ''}\n${logs?.stderr ?? ''}`.replaceAll(secret,'[redacted]').replaceAll(password,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]');
+      throw Error(`HTTP_FIXTURE_EXITED:${name} ${diagnostic}`);
+    }
     try { if(await check()) return; } catch {} await delay(250);
   }
   throw Error(`HTTP_FIXTURE_NOT_READY:${name}`);
+};
+const runBaseline = (base, runOwner) => {
+  sql(`alter role postgres password '${password}'`,'supabase_admin');
+  runOwner.dependency(1);
+  let finished = false;
+  try {
+    const output=execFileSync(process.execPath,['scripts/codex/validate-supabase-baseline-functional.mjs'],{
+      encoding:'utf8',timeout:120000,env:{...process.env,
+        DB_URL:port(db).replace('http://','postgresql://postgres@')+'/postgres',API_URL:base,FUNCTIONS_URL:base+'/functions/v1',
+        PGPASSWORD:password,ANON_KEY:anon,SERVICE_ROLE_KEY:service,REBANHOSYNC_SKIP_FUNCTIONS_SERVE:'1',REBANHOSYNC_DISPOSABLE_LOCAL_DB:'1',
+      },stdio:['ignore','pipe','pipe'],
+    });
+    finished = true; console.log(output);
+  } catch(error) {
+    finished = Number.isInteger(error.status) && !error.signal;
+    const diagnostic=String(error.stdout??'')+'\n'+String(error.stderr??'');
+    throw new Error(diagnostic.replaceAll(secret,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]').replaceAll(password,'[redacted]'));
+  } finally { if (finished) runOwner.dependency(-1); }
 };
 
 test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull',async t=>{
@@ -81,8 +103,9 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
     mkdirSync(dir); dirCreated = true; writeFileSync(path.join(dir, '.v3-owner'), run, { flag:'wx' });
     requireLocalImages(docker, Object.values(images));
     docker(['network','create','--label',`${label}=${run}`,prefix]);
-    create(db,images.db,{POSTGRES_HOST_AUTH_METHOD:'trust'},['--publish','127.0.0.1::5432']);
+    create(db,images.db,{POSTGRES_HOST_AUTH_METHOD:'trust'},['--publish','127.0.0.1::5432'], process.env.J11_HTTP_ONLY === '1' ? ['postgres','-c','listen_addresses=*','-c','shared_preload_libraries=pg_cron','-c','cron.database_name=postgres','-c','cron.launch_active_jobs=off'] : []);
     await ready('postgres',()=>{docker(['exec',db,'pg_isready','-h','127.0.0.1','-U','postgres']);return true;});
+    if (process.env.J11_HTTP_ONLY === '1') sql('alter role postgres superuser;','supabase_admin');
     for(const f of readdirSync('supabase/migrations').filter(x=>x.endsWith('.sql')).sort()) sql(readFileSync(`supabase/migrations/${f}`,'utf8'));
     sql(`alter role postgres password '${password}'; alter role authenticator password '${password}'; alter role supabase_auth_admin password '${password}';`,'supabase_admin');
     const gatewayCode = `Deno.serve({port:9000},async req=>{ const u=new URL(req.url); const match=u.pathname.startsWith('/auth/v1')?['/auth/v1','${auth}:9999']:u.pathname.startsWith('/rest/v1')?['/rest/v1','${rest}:3000']:['/functions/v1','${edge}:9000']; const target='http://'+match[1]+u.pathname.slice(match[0].length)+u.search; try {return await fetch(new Request(target,req));} catch {return new Response('Fixture dependency unavailable',{status:502});} });`;
@@ -127,6 +150,50 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       insert into public.user_fazendas(user_id,fazenda_id,role) values ${users.map(u=>`('${u.id}','${u===outsider?other:farm}','${u===outsider?'owner':u.role}')`).join(',')};
       insert into public.animais(id,fazenda_id,identificacao,sexo) values ${animals.map(id=>`('${id}','${farm}','${id}','F')`).join(',')},('${foreign}','${other}','foreign','F');
       insert into public.sanitario_sync_v2_gates(fazenda_id,enabled,minimum_contract_version,maximum_contract_version,foundation_state) values('${farm}',true,3,3,'ready');`);
+    if (process.env.J11_HTTP_ONLY === '1') {
+      await t.test('J11 Auth, Edge, atomic RPC, replay and authenticated reconciliation', async () => {
+        const bull=randomUUID(), event=randomUUID();
+        sql(`insert into public.animais(id,fazenda_id,identificacao,sexo,status,habilitado_monta) values('${bull}','${farm}','J11 bull','M','ativo',true);`);
+        const tx=randomUUID(), opId=randomUUID();
+        const op={domain:'reproduction_v1',command:'apply_reproduction',contract_version:1,fazenda_id:farm,client_tx_id:tx,client_op_id:opId,
+          event:{id:event,animal_id:animals[0],occurred_at:'2026-02-01T15:00:00.000Z',payload:{occurrence_precision:'day',occurrence_date:'2026-02-01'}},
+          detail:{tipo:'IA',macho_id:bull,payload:{schema_version:1}}};
+        const envelope={client_id:'j11-http-device',fazenda_id:farm,client_tx_id:tx,ops:[op]};
+        const first=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+        assert.equal(first.status,200); assert.equal(first.data.results?.[0]?.status,'APPLIED',JSON.stringify(first.data));
+        const replay=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+        assert.equal(replay.status,200); assert.equal(replay.data.results?.[0]?.status,'APPLIED',JSON.stringify(replay.data));
+        assert.equal(replay.data.results[0].canonical_result.replayed,true);
+        assert.equal(sql(`select count(*) from public.eventos e join public.eventos_reproducao d on d.evento_id=e.id where e.id='${event}'`),'1');
+        const snapshot=await api('/rest/v1/rpc/reproduction_reconciliation_snapshot_v1',owner.token,'POST',{p_farm:farm,p_event:event,p_animal:animals[0]});
+        assert.equal(snapshot.status,200); assert.equal(snapshot.data.evento?.id,event); assert.equal(snapshot.data.detalhe?.evento_id,event);
+        const invalidTx=randomUUID(), invalid={...op,client_tx_id:invalidTx,client_op_id:randomUUID(),event:{...op.event,id:randomUUID()},detail:{...op.detail,macho_id:'invalid-uuid'}};
+        const invalidResult=await api('/functions/v1/sync-batch',owner.token,'POST',{...envelope,client_tx_id:invalidTx,ops:[invalid]});
+        assert.equal(invalidResult.status,200); assert.equal(invalidResult.data.results?.[0]?.status,'REJECTED',JSON.stringify(invalidResult.data));
+        assert.equal(invalidResult.data.results[0].reason_code,'REPRODUCTION_INPUT_INVALID');
+        const excluded=await api('/functions/v1/sync-batch',outsider.token,'POST',envelope);
+        assert.equal(excluded.status,403);
+      });
+      await t.test('J11 Dexie queue through real HTTP and reconciliation', () => {
+        runOwner.dependency(1);
+        let finished = false;
+        try {
+          const output=execFileSync(process.execPath,['node_modules/vitest/vitest.mjs','run','tests/codex/j11-reproduction-http.integration.test.ts','--pool=threads','--maxWorkers=1'],{
+            encoding:'utf8',timeout:180000,stdio:['ignore','pipe','pipe'],env:{...process.env,
+              VITE_SUPABASE_URL:base,VITE_SUPABASE_PUBLISHABLE_KEY:anon,VITE_SUPABASE_FUNCTIONS_URL:base+'/functions/v1',
+              J11_TEST_DB_URL:`postgresql://postgres:${password}@127.0.0.1:${new URL(port(db)).port}/postgres`,J11_TEST_DISPOSABLE:'1',
+            },
+          });
+          finished = true; console.log(output);
+        } catch(error) {
+          finished = Number.isInteger(error.status) && !error.signal;
+          const diagnostic=String(error.stdout??'')+'\n'+String(error.stderr??'');
+          throw new Error(diagnostic.replaceAll(secret,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]').replaceAll(password,'[redacted]'));
+        } finally { if (finished) runOwner.dependency(-1); }
+      });
+      if (process.env.A05_B04_BASELINE === '1') await t.test('baseline funcional no mesmo stack novo e descartável', () => runBaseline(base,runOwner));
+      return;
+    }
     await t.test('animal identifiers and ancestry enforce farm integrity', () => {
       const a=randomUUID(), b=randomUUID();
       assert.equal(sql("select public.animal_identifier_key(U&'  \\00C1\\00A0B  ');"), 'ab');
@@ -376,26 +443,7 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       assert.equal(results.length,2); assert.deepEqual(results[0].snapshot,closed.snapshot);
       assert.equal((await pull('sanitario_agenda_v2',`id=eq.${agenda}`))[0].status,'fechada');
     });
-    if(process.env.A05_B04_BASELINE==='1') await t.test('baseline funcional no mesmo stack novo e descartável',()=>{
-      sql(`alter role postgres password '${password}'`,'supabase_admin');
-      runOwner.dependency(1);
-      let finished = false;
-      try {
-        const output=execFileSync(process.execPath,['scripts/codex/validate-supabase-baseline-functional.mjs'],{
-          encoding:'utf8',timeout:120000,env:{...process.env,
-            DB_URL:port(db).replace('http://','postgresql://postgres@')+'/postgres',API_URL:base,FUNCTIONS_URL:base+'/functions/v1',
-            PGPASSWORD:password,ANON_KEY:anon,SERVICE_ROLE_KEY:service,REBANHOSYNC_SKIP_FUNCTIONS_SERVE:'1',REBANHOSYNC_DISPOSABLE_LOCAL_DB:'1',
-          },stdio:['ignore','pipe','pipe'],
-        });
-        finished = true;
-        console.log(output);
-      } catch(error) {
-        finished = Number.isInteger(error.status) && !error.signal;
-        // Only test labels/errors, never environment or credentials.
-        const diagnostic=String(error.stdout??'')+'\n'+String(error.stderr??'');
-        throw new Error(diagnostic.replaceAll(secret,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]').replaceAll(password,'[redacted]'));
-      } finally { if (finished) runOwner.dependency(-1); }
-    });
+    if(process.env.A05_B04_BASELINE==='1') await t.test('baseline funcional no mesmo stack novo e descartável',()=>runBaseline(base,runOwner));
     console.log('Task-owned HTTP stack verified; all published ports loopback; real Auth/Edge/PostgREST; no existing stack used.');
   } catch (error) { failure = error; }
   finally {

@@ -2252,6 +2252,12 @@ const Registrar = () => {
               {tipoManejo === "reproducao" && (
                 <ReproducaoResumoConfirmacao
                   tipoLabel={reproducaoData.tipo}
+                  resultadoDiagnostico={reproducaoData.tipo === "diagnostico" ? reproducaoData.resultadoDiagnostico : undefined}
+                  animais={selectedAnimais.map((id) => {
+                    const identificacao = animaisNoLote?.find((animal) => animal.id === id)?.identificacao ??
+                      (registrarContextRecords?.animal?.id === id ? registrarContextRecords.animal.identificacao : null);
+                    return identificacao?.trim() || "Identificação indisponível";
+                  })}
                   showCriasGeradas={reproducaoData.tipo === "parto"}
                   criasGeradas={reproducaoResumoCriasGeradas}
                   reprodutorLabel={reproducaoResumoReprodutorLabel}

@@ -24,6 +24,11 @@ import { getBirthEventId } from "@/lib/reproduction/neonatal";
 import { env } from "@/lib/env";
 import { isSanitarioV2PushEnabled } from "@/lib/offline/sanitarioV2Cutover";
 import {
+  addReproductiveDays,
+  reproductiveInstantKey,
+  reproductiveCivilDate,
+  reproductiveLocalInstant,
+  reproductiveEpisodeAfter,
   rebuildReproductiveProjection,
   type ReproductiveProjection,
   type ReproductiveProjectionEvent,
@@ -31,6 +36,8 @@ import {
 
 export interface ReproductionDraftInput {
   tipo: ReproTipoEnum;
+  dataOcorrencia?: string;
+  horaOcorrencia?: string;
   machoId?: string | null;
   observacoes?: string;
   resultadoDiagnostico?: string;
@@ -86,15 +93,16 @@ function isValidDateKey(value: string | null | undefined): value is string {
 }
 
 function addGestationDays(value: string | null | undefined, days: number) {
-  if (!value) return null;
-  const parsed = new Date(value);
-  if (Number.isNaN(parsed.getTime())) return null;
-  parsed.setUTCDate(parsed.getUTCDate() + days);
-  return parsed.toISOString().slice(0, 10);
+  return value ? addReproductiveDays(value, days) : null;
 }
 
 function throwReproIssues(issues: EventValidationIssue[]): never {
   throw new EventValidationError(issues);
+}
+
+function pendingOccurrence(input: BuildReproductionGestureInput, occurredAt: string) {
+  return { occurred_at: occurredAt, payload: input.data.dataOcorrencia && !input.data.horaOcorrencia
+    ? { occurrence_precision: "day", occurrence_date: input.data.dataOcorrencia } : {} };
 }
 
 function throwReproIssue(code: string, field: string, message: string): never {
@@ -166,6 +174,8 @@ function readDraftFromFact(event: Evento, detail: EventoReproducao) {
   const payload = detail.payload as Record<string, unknown>;
   return {
     tipo: detail.tipo,
+    dataOcorrencia: event.payload?.occurrence_precision === "day" && typeof event.payload?.occurrence_date === "string"
+      ? event.payload.occurrence_date : undefined,
     machoId: detail.macho_id,
     observacoes: event.observacoes ?? undefined,
     resultadoDiagnostico:
@@ -276,6 +286,9 @@ async function resolveCorrectionInput(
   }
   await validateCorrectionAncestry(corrected, correctedDetail);
   const sourceData = readDraftFromFact(corrected, correctedDetail);
+  if (input.occurredAt && reproductiveInstantKey(input.occurredAt) !== reproductiveInstantKey(corrected.occurred_at) && !hasOwn(input.data, "dataOcorrencia")) {
+    sourceData.dataOcorrencia = undefined;
+  }
   if (correctedDetail.tipo === "parto") {
     const immutableFields: Array<keyof ReproductionDraftInput> = [
       "dataParto",
@@ -498,7 +511,7 @@ async function resolvePartoContext(
     typeof existingPartoPayload.episode_evento_id === "string"
       ? existingPartoPayload.episode_evento_id
       : null;
-  const existingLinkMethod =
+  const existingLinkMethod: ReproductionDraftInput["episodeLinkMethod"] =
     existingPartoPayload &&
     (existingPartoPayload.episode_link_method === "manual" ||
       existingPartoPayload.episode_link_method === "auto_last_open_service" ||
@@ -540,7 +553,7 @@ async function resolvePartoContext(
           ? "REPRO_PARTO_EPISODE_TYPE_INVALID"
           : serviceEvent.deleted_at || serviceDetail.deleted_at
             ? "REPRO_PARTO_EPISODE_DELETED"
-            : serviceEvent.occurred_at > occurredAt
+            : reproductiveEpisodeAfter(serviceEvent, pendingOccurrence(input, occurredAt))
               ? "REPRO_PARTO_EPISODE_AFTER_BIRTH"
               : requestedEpisodeId &&
                   !replaysExistingParto &&
@@ -562,7 +575,7 @@ async function resolvePartoContext(
   return {
     episodeEventoId: episodeId,
     episodeLinkMethod: replaysExistingParto
-      ? existingLinkMethod ?? "manual"
+      ? existingLinkMethod ?? ("manual" as const)
       : requestedEpisodeId
         ? "manual" as const
         : "auto_last_open_service" as const,
@@ -622,7 +635,7 @@ async function resolveAbortoContext(
     existingPayload && typeof existingPayload.episode_evento_id === "string"
       ? existingPayload.episode_evento_id
       : null;
-  const existingLinkMethod =
+  const existingLinkMethod: ReproductionDraftInput["episodeLinkMethod"] =
     existingPayload &&
     (existingPayload.episode_link_method === "manual" ||
       existingPayload.episode_link_method === "auto_last_open_service" ||
@@ -658,7 +671,7 @@ async function resolveAbortoContext(
           ? "REPRO_ABORTO_EPISODE_TYPE_INVALID"
           : serviceEvent.deleted_at || serviceDetail.deleted_at
             ? "REPRO_ABORTO_EPISODE_DELETED"
-            : serviceEvent.occurred_at > occurredAt
+            : reproductiveEpisodeAfter(serviceEvent, pendingOccurrence(input, occurredAt))
               ? "REPRO_ABORTO_EPISODE_AFTER_LOSS"
               : null;
 
@@ -675,7 +688,7 @@ async function resolveAbortoContext(
   return {
     episodeEventoId: episodeId,
     episodeLinkMethod: replaysExisting
-      ? existingLinkMethod ?? "manual"
+      ? existingLinkMethod ?? ("manual" as const)
       : requestedEpisodeId
         ? "manual" as const
         : "auto_last_open_service" as const,
@@ -785,7 +798,7 @@ async function validateDiagnosticEpisodeAndResolveDpp(
                 code: "REPRO_DIAGNOSIS_EPISODE_DELETED",
                 message: "O episodio vinculado nao esta ativo.",
               }
-            : serviceEvent.occurred_at > occurredAt
+            : reproductiveEpisodeAfter(serviceEvent, pendingOccurrence(input, occurredAt))
               ? {
                   code: "REPRO_DIAGNOSIS_EPISODE_AFTER_DIAGNOSIS",
                   message: "O servico vinculado nao pode ocorrer depois do diagnostico.",
@@ -1005,8 +1018,9 @@ export function buildReproductionGesture({
             nature: "correction",
             corrected_event_id: corrigeEventoId,
           },
+          ...(data.dataOcorrencia && !data.horaOcorrencia ? { occurrence_precision: "day", occurrence_date: data.dataOcorrencia } : {}),
         }
-      : {},
+      : data.dataOcorrencia && !data.horaOcorrencia ? { occurrence_precision: "day", occurrence_date: data.dataOcorrencia } : {},
     tipo: data.tipo,
     machoId: data.tipo === "aborto" ? null : data.machoId ?? paiId ?? null,
     observacoes: data.observacoes ?? "",
@@ -1056,7 +1070,48 @@ export async function prepareReproductionGesture(
 ) {
   await requireTenantSensitiveAccess();
   input = await resolveCorrectionInput(input);
-  const occurredAt = input.occurredAt ?? new Date().toISOString();
+  let occurredAt = input.occurredAt ?? new Date().toISOString();
+  if (input.data.dataOcorrencia !== undefined) {
+    const date = input.data.dataOcorrencia;
+    const now = new Date();
+    const today = reproductiveCivilDate(now);
+    const animal = await db.state_animais.get(input.animalId);
+    if (!isValidDateKey(date) || date > today || (animal?.data_nascimento && date < animal.data_nascimento)) {
+      throwReproIssues([{ code: "REPRO_OCCURRENCE_DATE_INVALID", field: "dataOcorrencia", message: "Informe uma data valida, nao futura e posterior ao nascimento." }]);
+    }
+    const time = input.data.horaOcorrencia;
+    const existing = input.eventId ? await db.event_eventos.get(input.eventId) : null;
+    const previous = existing && existing.fazenda_id === input.fazendaId && existing.animal_id === input.animalId
+      ? new Date(existing.occurred_at) : null;
+    const previousDate = previous && !Number.isNaN(previous.getTime())
+      ? reproductiveCivilDate(previous) : null;
+    if (time && !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+      throwReproIssues([{ code: "REPRO_OCCURRENCE_TIME_REQUIRED", field: "horaOcorrencia", message: "Informe o horario conhecido do manejo retrospectivo." }]);
+    }
+    if (time) {
+      const instant = reproductiveLocalInstant(date, time);
+      if (!instant || instant > now) {
+        throwReproIssues([{ code: "REPRO_OCCURRENCE_TIME_INVALID", field: "horaOcorrencia", message: "Informe um horario valido que nao esteja no futuro." }]);
+      }
+      occurredAt = instant.toISOString();
+    } else {
+      // The timestamp is a storage representative only; the event payload marks day precision.
+      const [year, month, day] = date.split("-").map(Number);
+      const candidate = new Date(Date.UTC(year, month - 1, day, 15));
+      occurredAt = existing && previousDate === date ? existing.occurred_at : candidate.toISOString();
+    }
+  }
+  if (input.data.tipo === "diagnostico" && !input.data.episodeEventoId && input.data.episodeLinkMethod === "auto_last_open_service") {
+    const history = await loadReproductiveHistory(input.fazendaId, input.animalId, input.eventId ?? "");
+    const pending = pendingOccurrence(input, occurredAt);
+    const ambiguous = history.some(event => addReproductiveDays(event.occurred_at, 0) === addReproductiveDays(occurredAt, 0) &&
+      (pending.payload.occurrence_precision === "day" || event.payload?.occurrence_precision === "day" ||
+        reproductiveInstantKey(event.occurred_at) === reproductiveInstantKey(occurredAt)));
+    if (ambiguous) throwReproIssue("REPRO_EVENT_ORDER_AMBIGUOUS", "dataOcorrencia", "A ordem dos manejos no mesmo dia não pode ser determinada.");
+    const projection = rebuildReproductiveProjection(history.filter(event => reproductiveEpisodeAfter(pending, event)));
+    if (projection.inconsistency) throwReproIssue("REPRO_DIAGNOSIS_EPISODE_AMBIGUOUS", "episodeEventoId", "A historia reprodutiva nao permite vincular o diagnostico com seguranca.");
+    if (projection.currentEpisodeId) input = { ...input, data: { ...input.data, episodeEventoId: projection.currentEpisodeId } };
+  }
   const diagnostic = await validateDiagnosticEpisodeAndResolveDpp(
     input,
     occurredAt,
@@ -1076,7 +1131,7 @@ export async function prepareReproductionGesture(
     data: {
       ...input.data,
       ...(input.data.tipo === "diagnostico"
-        ? { episodeLinkMethod: input.data.episodeLinkMethod ?? "manual" }
+        ? { episodeLinkMethod: input.data.episodeLinkMethod ?? ("manual" as const) }
         : {}),
       ...(input.data.tipo === "parto"
         ? {
@@ -1097,6 +1152,27 @@ export async function prepareReproductionGesture(
           : expectedBirthDate ?? input.data.dataPrevistaParto,
     },
   });
+  if ((input.data.tipo === "cobertura" || input.data.tipo === "IA") &&
+      !(input.eventId && await db.event_eventos.get(input.eventId))) {
+    const history = await loadReproductiveHistory(input.fazendaId, input.animalId, built.eventId);
+    const pending = pendingOccurrence(input, occurredAt);
+    const overlapping = history.some(event =>
+      addReproductiveDays(event.occurred_at, 0) === addReproductiveDays(occurredAt, 0) &&
+      (pending.payload.occurrence_precision === "day" || event.payload?.occurrence_precision === "day" ||
+       reproductiveInstantKey(event.occurred_at) === reproductiveInstantKey(occurredAt)));
+    if (overlapping) {
+      throwReproIssues([{ code: "REPRO_EVENT_ORDER_AMBIGUOUS", field: "dataOcorrencia", message: "A ordem dos manejos no mesmo dia não pode ser determinada." }]);
+    }
+    const before = rebuildReproductiveProjection(history.filter(event => reproductiveEpisodeAfter(pending, event)));
+    if (before.inconsistency || before.status === "PRENHA") {
+      throwReproIssues([{ code: "REPRO_SERVICE_DURING_PREGNANCY", field: "tipo", message: "A prenhez confirmada exige encerramento factual antes de um novo servico." }]);
+    }
+    const original = rebuildReproductiveProjection(history);
+    const prospective = await rebuildProjectionWithPendingEvent(input, built);
+    if (!original.inconsistency && prospective.inconsistency) {
+      throwReproIssues([{ code: "REPRO_SERVICE_HISTORY_CONFLICT", field: "dataOcorrencia", message: "O servico conflita com fatos reprodutivos posteriores." }]);
+    }
+  }
   const projection =
     input.data.tipo === "diagnostico" ||
     input.data.tipo === "parto" ||
@@ -1166,8 +1242,8 @@ function parseInstantTimestamp(value: unknown): number | null {
 }
 
 function sameInstantTimestamp(left: unknown, right: unknown) {
-  const leftInstant = parseInstantTimestamp(left);
-  const rightInstant = parseInstantTimestamp(right);
+  const leftInstant = typeof left === "string" && parseInstantTimestamp(left) !== null ? reproductiveInstantKey(left) : null;
+  const rightInstant = typeof right === "string" && parseInstantTimestamp(right) !== null ? reproductiveInstantKey(right) : null;
   return leftInstant !== null && rightInstant !== null && leftInstant === rightInstant;
 }
 

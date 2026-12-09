@@ -3,8 +3,8 @@ import { computeReproStatus, type AnimalReproStatus } from "./status";
 import type { ReproEventJoined } from "./selectors";
 import type { ReproStatus } from "./types";
 
-export type ReproCycleLane = "vazias" | "servidas" | "prenhas" | "paridas";
-export type ReproDashboardFilter = "todas" | "atencao" | ReproCycleLane;
+export type ReproCycleLane = "vazias" | "servidas" | "prenhas" | "paridas" | "indeterminado";
+export type ReproDashboardFilter = "todas" | "atencao" | Exclude<ReproCycleLane, "indeterminado">;
 export type ReproActionUrgency = "atencao" | "planejado" | "estavel";
 
 export interface ReproDashboardAnimal extends Animal {
@@ -58,6 +58,10 @@ type BuildReproductionDashboardInput = {
   events: ReproEventJoined[];
   now?: Date;
 };
+
+function hasUncertainState(status: AnimalReproStatus) {
+  return Boolean(status.inconsistency && status.inconsistency !== "PARTO_WITHOUT_EPISODE" && status.inconsistency !== "ABORTO_WITHOUT_EPISODE");
+}
 
 const LAST_EVENT_LABELS: Record<ReproTipoEnum, string> = {
   cobertura: "Cobertura",
@@ -165,10 +169,7 @@ function getActionForStatus(animalId: string, status: ReproStatus) {
   return {
     actionLabel: "Registrar cobertura / IA",
     actionHref: `/animais/${animalId}/reproducao?tipo=cobertura`,
-    nextActionLabel:
-      status === "PARIDA_ABERTA"
-        ? "Nova cobertura recomendada"
-        : "Apta para cobertura / IA",
+    nextActionLabel: "Avaliar para cobertura / IA",
   };
 }
 
@@ -224,19 +225,23 @@ export function buildReproductionDashboard({
         right.occurred_at.localeCompare(left.occurred_at),
       );
       const reproStatus = computeReproStatus(history);
-      const lane = getLane(reproStatus.status);
-      let nextActionDate = normalizeDate(reproStatus.predictionDate);
+      const uncertain = hasUncertainState(reproStatus);
+      const lane = uncertain ? "indeterminado" : getLane(reproStatus.status);
+      let nextActionDate = uncertain ? null : normalizeDate(reproStatus.predictionDate);
       if (
-        reproStatus.status === "PARIDA_PUERPERIO" &&
+        !uncertain && reproStatus.status === "PARIDA_PUERPERIO" &&
         reproStatus.lastEventDate
       ) {
         nextActionDate = addDaysFromValue(reproStatus.lastEventDate, 60);
       }
-      const { actionHref, actionLabel, nextActionLabel } = getActionForStatus(
+      const action = getActionForStatus(
         animal.id,
         reproStatus.status,
       );
-      const urgency = getUrgency(
+      const { actionHref, actionLabel, nextActionLabel } = hasUncertainState(reproStatus)
+        ? { actionHref: `/animais/${animal.id}/reproducao`, actionLabel: "Revisar histórico", nextActionLabel: "Revisar histórico reprodutivo" }
+        : action;
+      const urgency = uncertain ? "atencao" : getUrgency(
         reproStatus.status,
         nextActionDate,
         todayKey,
@@ -278,7 +283,7 @@ export function buildReproductionDashboard({
       lane: animal.lane,
       urgency: animal.urgency,
       title: animal.nextActionLabel,
-      helper: `Status atual: ${animal.reproStatus.status.replaceAll("_", " ").toLowerCase()}`,
+      helper: hasUncertainState(animal.reproStatus) ? "Estado reprodutivo indeterminado" : `Status atual: ${animal.reproStatus.status.replaceAll("_", " ").toLowerCase()}`,
       date: animal.nextActionDate,
       actionLabel: animal.actionLabel,
       actionHref: animal.actionHref,
@@ -295,15 +300,15 @@ export function buildReproductionDashboard({
 
   const totals = {
     femeasAtivas: dashboardAnimals.length,
-    servidas: dashboardAnimals.filter((animal) => animal.reproStatus.status === "SERVIDA")
+    servidas: dashboardAnimals.filter((animal) => !hasUncertainState(animal.reproStatus) && animal.reproStatus.status === "SERVIDA")
       .length,
-    prenhas: dashboardAnimals.filter((animal) => animal.reproStatus.status === "PRENHA")
+    prenhas: dashboardAnimals.filter((animal) => !hasUncertainState(animal.reproStatus) && animal.reproStatus.status === "PRENHA")
       .length,
     paridas: dashboardAnimals.filter((animal) =>
-      ["PARIDA_PUERPERIO", "PARIDA_ABERTA"].includes(animal.reproStatus.status),
+      !hasUncertainState(animal.reproStatus) && ["PARIDA_PUERPERIO", "PARIDA_ABERTA"].includes(animal.reproStatus.status),
     ).length,
     abertas: dashboardAnimals.filter((animal) =>
-      ["VAZIA", "PARIDA_ABERTA"].includes(animal.reproStatus.status),
+      !hasUncertainState(animal.reproStatus) && ["VAZIA", "PARIDA_ABERTA"].includes(animal.reproStatus.status),
     ).length,
     atencao: dashboardAnimals.filter((animal) => animal.urgency === "atencao").length,
   };
@@ -311,21 +316,21 @@ export function buildReproductionDashboard({
   const focus = {
     diagnosticosPendentes: dashboardAnimals.filter(
       (animal) =>
-        animal.reproStatus.status === "SERVIDA" &&
+        !hasUncertainState(animal.reproStatus) && animal.reproStatus.status === "SERVIDA" &&
         Boolean(animal.nextActionDate) &&
         animal.nextActionDate <= todayKey,
     ).length,
     partosProximos: dashboardAnimals.filter(
       (animal) =>
-        animal.reproStatus.status === "PRENHA" &&
+        !hasUncertainState(animal.reproStatus) && animal.reproStatus.status === "PRENHA" &&
         Boolean(animal.nextActionDate) &&
         animal.nextActionDate <= nearBirthKey,
     ).length,
     puerperioAtivo: dashboardAnimals.filter(
-      (animal) => animal.reproStatus.status === "PARIDA_PUERPERIO",
+      (animal) => !hasUncertainState(animal.reproStatus) && animal.reproStatus.status === "PARIDA_PUERPERIO",
     ).length,
     femeasAptas: dashboardAnimals.filter((animal) =>
-      ["VAZIA", "PARIDA_ABERTA"].includes(animal.reproStatus.status),
+      !hasUncertainState(animal.reproStatus) && ["VAZIA", "PARIDA_ABERTA"].includes(animal.reproStatus.status),
     ).length,
   };
 

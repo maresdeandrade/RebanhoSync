@@ -352,7 +352,7 @@ describe("reproduction diagnosis remote pull", () => {
     }));
   });
 
-  it("preserves a pending local fact and does not advance its cursor", async () => {
+  it.each(["eventos_reproducao", "reproduction_v1"])("preserves a pending %s fact and does not advance its cursor", async (table) => {
     await seedAnimal("cow-pending");
     const localEvent = eventRow("diagnosis-pending", "cow-pending", now);
     const localDetail = detailRow("diagnosis-pending", "diagnostico", {
@@ -365,9 +365,9 @@ describe("reproduction diagnosis remote pull", () => {
       client_op_id: "pending-op",
       client_tx_id: "pending-tx",
       op_order: 1,
-      table: "eventos_reproducao",
+      table,
       action: "INSERT",
-      record: localDetail,
+      record: table === "reproduction_v1" ? { fazenda_id: "farm-1", event: localEvent, detail: localDetail } : localDetail,
       created_at: now,
     });
     const service = eventRow("service-pending", "cow-pending", "2026-01-01T10:00:00.000Z");
@@ -387,16 +387,16 @@ describe("reproduction diagnosis remote pull", () => {
     expect(await db.sync_pull_cursors.count()).toBe(0);
   });
 
-  it("preserves a pending reproductive event during the generic initial pull", async () => {
+  it.each(["eventos", "reproduction_v1"])("preserves a pending %s event during the generic initial pull", async (table) => {
     const localEvent = eventRow("diagnosis-initial-pending", "cow-pending", now);
     await db.event_eventos.put(localEvent as never);
     await db.queue_ops.add({
       client_op_id: "pending-event-op",
       client_tx_id: "pending-event-tx",
       op_order: 0,
-      table: "eventos",
+      table,
       action: "INSERT",
-      record: localEvent,
+      record: table === "reproduction_v1" ? { fazenda_id: "farm-1", event: localEvent } : localEvent,
       created_at: now,
     });
     mockRemote([

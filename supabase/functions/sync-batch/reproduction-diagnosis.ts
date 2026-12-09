@@ -1,5 +1,27 @@
 import { isRecord, type Operation } from "./rules.ts";
 
+function occurrenceTime(event: Record<string, unknown>): { day: string; instant: string; precision: string } | null {
+  if (typeof event.occurred_at !== "string") return null;
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}(?::?\d{2})?)$/.exec(event.occurred_at);
+  if (!match) return null;
+  const zone = match[4] === "Z" ? "Z" : match[4].length === 3 ? `${match[4]}:00` : match[4].length === 5 ? `${match[4].slice(0, 3)}:${match[4].slice(3)}` : match[4];
+  const millis = Date.parse(`${match[1]}T${match[2]}${zone}`);
+  if (!Number.isFinite(millis)) return null;
+  const day = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(millis));
+  const payload = isRecord(event.payload) ? event.payload : {};
+  if (payload.occurrence_precision === "day" && payload.occurrence_date !== day) return null;
+  if (payload.occurrence_precision != null && payload.occurrence_precision !== "day") return null;
+  return { day, instant: `${new Date(millis).toISOString().slice(0, 19)}.${(match[3] ?? "").padEnd(9, "0")}Z`, precision: String(payload.occurrence_precision ?? "instant") };
+}
+
+function invalidEpisodeChronology(episode: Record<string, unknown>, event: Record<string, unknown>): boolean {
+  const service = occurrenceTime(episode);
+  const fact = occurrenceTime(event);
+  if (!service || !fact) return true;
+  if (service.day !== fact.day) return service.day > fact.day;
+  return service.precision === "instant" && fact.precision === "instant" && service.instant > fact.instant;
+}
+
 type ProcessedResult = {
   op_id: string;
   status: string;
@@ -130,8 +152,7 @@ function fingerprint(
     fields.map((field) => {
       const value = record[field] ?? null;
       if (TEMPORAL_FINGERPRINT_FIELDS.has(field) && typeof value === "string") {
-        const timestamp = Date.parse(value);
-        return [field, Number.isNaN(timestamp) ? value : new Date(timestamp).toISOString()];
+        return [field, occurrenceTime({ occurred_at: value })?.instant ?? value];
       }
       return [field, value];
     }),
@@ -270,9 +291,7 @@ export function validateOptionalReproductionEpisode(input: {
     return "INVALID_EPISODE_REFERENCE";
   }
   if (
-    typeof input.episode.occurred_at !== "string" ||
-    typeof input.event.occurred_at !== "string" ||
-    input.episode.occurred_at > input.event.occurred_at
+    invalidEpisodeChronology(input.episode, input.event)
   ) {
     return "INVALID_EPISODE_CHRONOLOGY";
   }
@@ -365,9 +384,7 @@ export function validatePregnancyDiagnosis(input: {
     return "INVALID_EPISODE_REFERENCE";
   }
   if (
-    typeof input.episode.occurred_at !== "string" ||
-    typeof input.event.occurred_at !== "string" ||
-    input.episode.occurred_at > input.event.occurred_at
+    invalidEpisodeChronology(input.episode, input.event)
   ) {
     return "INVALID_EPISODE_CHRONOLOGY";
   }
