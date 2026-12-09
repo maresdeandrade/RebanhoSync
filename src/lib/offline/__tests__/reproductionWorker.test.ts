@@ -110,6 +110,20 @@ it("preserves legacy reproductive writes for recovery instead of sending generic
   expect((await db.queue_gestures.get(tx))?.status).toBe("PENDING");
 });
 
+it("preserves a rejected legacy sibling while blocking unresolved legacy work", async () => {
+  const tx = "60000000-0000-4000-8000-000000000099";
+  const rejected = { client_op_id: "rejected-legacy", client_tx_id: tx, table: "eventos", action: "INSERT", record: { id: event, dominio: "reproducao" }, created_at: "2026-01-01", sync_state: "REJECTED", blocked_reason: "ORIGINAL_REJECTION" } as const;
+  const pending = { client_op_id: "pending-legacy", client_tx_id: tx, table: "eventos_reproducao", action: "INSERT", record: { evento_id: event }, created_at: "2026-01-01", sync_state: "PENDING" } as const;
+  await db.queue_gestures.put({ client_tx_id: tx, fazenda_id: farm, client_id: "old", status: "PENDING", created_at: "2026-01-01" } as never);
+  await db.queue_ops.bulkPut([rejected, pending] as never);
+  const send = vi.fn(); vi.stubGlobal("fetch", send);
+  await processGesture((await db.queue_gestures.get(tx))!);
+  expect(send).not.toHaveBeenCalled();
+  expect(await db.queue_ops.get(rejected.client_op_id)).toEqual(rejected);
+  expect(await db.queue_ops.get(pending.client_op_id)).toMatchObject({ sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
+  expect((await db.queue_gestures.get(tx))?.status).toBe("PENDING");
+});
+
 it("converts an intact legacy pair only after an authenticated snapshot proves the remote identity absent", async () => {
   const tx = "60000000-0000-4000-8000-000000000002", eventOp = "70000000-0000-4000-8000-000000000002", detailOp = "80000000-0000-4000-8000-000000000002";
   const eventRecord = { id: event, fazenda_id: farm, dominio: "reproducao", animal_id: animal, occurred_at: "2026-01-01T12:00:00Z", client_op_id: eventOp, client_tx_id: tx, payload: {} };

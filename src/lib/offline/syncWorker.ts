@@ -2410,21 +2410,6 @@ export async function processGesture(gesture: Gesture) {
       .where("client_tx_id")
       .equals(gesture.client_tx_id)
       .toArray();
-    const legacyReproduction = queuedOps.filter(op => op.table === "eventos_reproducao" || (op.table === "eventos" && op.record?.dominio === "reproducao"));
-    if (legacyReproduction.length) {
-      try {
-        const { session } = await getValidSession();
-        await revalidateRecoveredFarmForSync(session, gesture.fazenda_id);
-        if (await recoverLegacyReproductionGesture(gesture)) return;
-      } catch {
-        // Preserve the original queue whenever auth or the remote observation is unavailable.
-      }
-      await db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
-        for (const op of legacyReproduction) await db.queue_ops.update(op.client_op_id, { sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
-        await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
-      });
-      return;
-    }
     if (queuedOps.some((op) => op.sanitary_receipt)) {
       // Restart after receipt installation does not need another remote write.
       // Other domains and terminal siblings retain their exact queued state.
@@ -2450,6 +2435,21 @@ export async function processGesture(gesture: Gesture) {
             },
         ),
       );
+      return;
+    }
+    const legacyReproduction = queuedOps.filter(op => op.sync_state !== "REJECTED" && (op.table === "eventos_reproducao" || (op.table === "eventos" && op.record?.dominio === "reproducao")));
+    if (legacyReproduction.length) {
+      try {
+        const { session } = await getValidSession();
+        await revalidateRecoveredFarmForSync(session, gesture.fazenda_id);
+        if (await recoverLegacyReproductionGesture(gesture)) return;
+      } catch {
+        // Preserve the original queue whenever auth or the remote observation is unavailable.
+      }
+      await db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+        for (const op of legacyReproduction) await db.queue_ops.update(op.client_op_id, { sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
+        await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "REPRODUCTION_LEGACY_RECONCILIATION_REQUIRED" });
+      });
       return;
     }
     const readyOps = selectReproductionReadyOps(queuedOps, queuedOps.filter(
