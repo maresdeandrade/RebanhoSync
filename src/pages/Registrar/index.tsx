@@ -1047,10 +1047,7 @@ const Registrar = () => {
     supportsDraftAnimalsInFinanceiroNatureza(financeiroData.natureza) &&
     selectedAnimais.length === 0 &&
     !isFinanceiroSociedade;
-  const reproducaoResumoCriasGeradas = Math.max(
-    1,
-    reproducaoData.numeroCrias ?? reproducaoData.crias?.length ?? 1,
-  );
+  const reproducaoResumoCriasGeradas = reproducaoData.crias?.filter(cria => cria.resultado === "vivo").length ?? 0;
   const reproducaoResumoReprodutorLabel = reproducaoData.machoId ? (
     <BullNameDisplay machoId={reproducaoData.machoId} />
   ) : null;

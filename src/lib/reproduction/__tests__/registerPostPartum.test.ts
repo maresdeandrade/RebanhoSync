@@ -88,9 +88,9 @@ const hookCleanups: (() => void)[] = [];
 async function enable() {
   localStorage.setItem("rebanhosync:sanitario-v2-push", "local");
   await db.sync_sanitario_v2_cutovers.put({
-    key: `${farm}:2`,
+    key: `${farm}:3`,
     fazenda_id: farm,
-    contract_version: 2,
+    contract_version: 3,
     status: "APPLIED",
     prepared_at: now,
     applying_at: null,
@@ -356,6 +356,49 @@ describe("registro prospectivo pós-parto", () => {
       new Set([result.txId]),
     );
   });
+  it("recupera a sincronização das intenções neonatais criadas antes do cutover", async () => {
+    const drafts = buildCalfJourneyAgendaOps({ fazendaId: farm, calf, mother: input.mother }).sanitarioAgendaV2
+      .filter(draft => draft.agenda.acao_sanitaria === "cura_umbigo");
+    const birthTx = await createGesture(farm, [
+      { table: "eventos", action: "INSERT", record: { id: birthId, dominio: "reproducao", animal_id: motherId, occurred_at: now, payload: {} } },
+      { table: "eventos_reproducao", action: "INSERT", record: { evento_id: birthId, tipo: "parto", payload: { schema_version: 1 } } },
+    ], { sanitarioAgendaV2: drafts, enqueueSanitarioAgendaV2: false });
+    expect((await db.queue_ops.toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(0);
+    const birthOp = (await db.queue_ops.toArray()).find(op => op.client_tx_id === birthTx && op.table === "reproduction_v1")!;
+    expect(birthOp).toBeTruthy();
+    await enable();
+    await registerPostPartumGesture(input, readContext);
+    expect((await db.queue_ops.toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(1);
+    await db.queue_gestures.update(birthTx, { operation_results: [{ op_id: birthOp.client_op_id, status: "APPLIED", matched: true, recorded_at: now, operation_identity: { fazenda_id: farm, event_id: birthId, client_op_id: birthOp.client_op_id, client_tx_id: birthTx }, canonical_result: { status: "APPLIED", fazenda_id: farm, event_id: birthId, client_op_id: birthOp.client_op_id, client_tx_id: birthTx } }] });
+    await registerPostPartumGesture(input, readContext);
+    const commands = (await db.queue_ops.toArray()).filter(op => op.table === "sanitario_v2" && op.record.command === "create_agenda");
+    expect(commands).toHaveLength(4);
+    expect(new Set(commands.map(op => op.record.payload.agenda.id)).size).toBe(4);
+    expect(await db.ops_sanitario_agenda_v2.count()).toBe(4);
+    await registerPostPartumGesture(input, readContext);
+    expect((await db.queue_ops.toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(4);
+  });
+  it("preserva intenção alterada e reverte promoção quando a fila falha", async () => {
+    const drafts = buildCalfJourneyAgendaOps({ fazendaId: farm, calf, mother: input.mother }).sanitarioAgendaV2
+      .filter(draft => draft.agenda.acao_sanitaria === "cura_umbigo");
+    const birthTx = await createGesture(farm, [
+      { table: "eventos", action: "INSERT", record: { id: birthId, dominio: "reproducao", animal_id: motherId, occurred_at: now, payload: {} } },
+      { table: "eventos_reproducao", action: "INSERT", record: { evento_id: birthId, tipo: "parto", payload: { schema_version: 1 } } },
+    ], { sanitarioAgendaV2: drafts, enqueueSanitarioAgendaV2: false });
+    const birthOp = (await db.queue_ops.toArray()).find(op => op.client_tx_id === birthTx && op.table === "reproduction_v1")!;
+    await db.queue_gestures.update(birthTx, { operation_results: [{ op_id: birthOp.client_op_id, status: "APPLIED", matched: true, recorded_at: now, operation_identity: { fazenda_id: farm, event_id: birthId, client_op_id: birthOp.client_op_id, client_tx_id: birthTx }, canonical_result: { status: "APPLIED", fazenda_id: farm, event_id: birthId, client_op_id: birthOp.client_op_id, client_tx_id: birthTx } }] });
+    await db.ops_sanitario_agenda_v2.update(drafts[0].agenda.id, { status: "cancelled" });
+    await enable();
+    const fail = () => { throw new Error("PROMOTION_WRITE_FAILURE"); };
+    db.queue_ops.hook("creating", fail);
+    await expect(registerPostPartumGesture(input, readContext)).rejects.toThrow("PROMOTION_WRITE_FAILURE");
+    db.queue_ops.hook("creating").unsubscribe(fail);
+    expect((await db.queue_ops.toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(0);
+    expect((await db.ops_sanitario_agenda_v2.get(drafts[1].agenda.id))?.metadata.birth_pending_snapshot_v1).toBeTypeOf("string");
+    await registerPostPartumGesture(input, readContext);
+    expect((await db.ops_sanitario_agenda_v2.get(drafts[0].agenda.id))?.status).toBe("cancelled");
+    expect((await db.queue_ops.toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(3);
+  });
   it("a role allowed to record facts does not gain sanitary planning rights", async () => {
     await enable();
     context.role = "cowboy";
@@ -370,6 +413,15 @@ describe("registro prospectivo pós-parto", () => {
     expect(result.sanitary.reason).toBe("cutover_unavailable");
     expect(await db.ops_sanitario_agenda_v2.count()).toBe(0);
     expect(await db.event_eventos.count()).toBe(1);
+  });
+  it("não considera um cutover antigo da versão 2 suficiente para o contrato 3", async () => {
+    await enable();
+    const current = (await db.sync_sanitario_v2_cutovers.get(`${farm}:3`))!;
+    await db.sync_sanitario_v2_cutovers.delete(`${farm}:3`);
+    await db.sync_sanitario_v2_cutovers.put({ ...current, key: `${farm}:2`, contract_version: 2 });
+    const result = await registerPostPartumGesture(input, readContext);
+    expect(result.sanitary.reason).toBe("cutover_unavailable");
+    expect(await db.ops_sanitario_agenda_v2.count()).toBe(0);
   });
   it.each(["cancelada", "executada", "programada"])(
     "preserves an existing %s V2 row, revision and schedule",

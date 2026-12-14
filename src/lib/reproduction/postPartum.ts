@@ -111,7 +111,7 @@ export function buildPostPartumOps({
         ...currentPayload,
         neonatal_setup: {
           ...currentNeonatalSetup,
-          completed_at: occurredAt,
+          completed_at: currentNeonatalSetup.completed_at ?? occurredAt,
           birth_event_id: birthEventId ?? currentBirthEventId,
           mother_id: mother.id,
           father_id: calf.pai_id ?? null,

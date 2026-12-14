@@ -11,7 +11,7 @@ export function isReproductionCommandV1(value: unknown): value is Command {
 export async function executeReproductionCommandV1(client: RpcClient, op: Command, context: { fazendaId: string; clientTxId: string }) {
   const identity = { fazenda_id: op.fazenda_id, event_id: record(op.event) ? op.event.id : undefined, client_op_id: op.client_op_id, client_tx_id: op.client_tx_id };
   const rejected = (reason_code: string) => ({ op_id: op.client_op_id, operation_identity: identity, status: "REJECTED", retryable: false, reconciliation_required: true, reason_code });
-  const allowed = ["domain", "command", "contract_version", "fazenda_id", "client_op_id", "client_tx_id", "event", "detail"];
+  const allowed = ["domain", "command", "contract_version", "fazenda_id", "client_op_id", "client_tx_id", "event", "detail", "calves"];
   if (op.domain !== "reproduction_v1" || op.command !== "apply_reproduction" || op.contract_version !== 1 ||
       Object.keys(op).some(key => !allowed.includes(key)) || !isUuid(op.fazenda_id) || !isUuid(op.client_op_id) || !isUuid(op.client_tx_id) ||
       !record(op.event) || !isUuid(op.event.id) || !isUuid(op.event.animal_id) || typeof op.event.occurred_at !== "string" || Number.isNaN(Date.parse(op.event.occurred_at)) ||

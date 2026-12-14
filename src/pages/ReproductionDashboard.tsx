@@ -40,6 +40,7 @@ import {
   summarizePendingAnimalLifecycleTransitions,
 } from "@/lib/animals/lifecycle";
 import { db } from "@/lib/offline/db";
+import { formatBirthOutcome } from "@/lib/reproduction/birthOutcome";
 import {
   buildReproductionDashboard,
   type ReproActionUrgency,
@@ -117,6 +118,10 @@ function formatTimelineDetail(event: ReproEventJoined) {
   }
   if (numeroCrias) {
     detailParts.push(`${numeroCrias} cria(s)`);
+  }
+  if (event.details.tipo === "parto") {
+    const outcome = formatBirthOutcome(payload);
+    if (outcome) detailParts.push(outcome);
   }
   if (typeof payload.data_prevista_parto === "string") {
     detailParts.push(

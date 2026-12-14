@@ -176,6 +176,15 @@ describe("createRegistrarFinalizeController", () => {
     ]);
   });
 
+  it("entrega as intenções neonatais ao mesmo gesto do parto", async () => {
+    const deps = buildControllerDeps();
+    const drafts = [{ animal_id: "calf" }];
+    deps.tracks.resolveNonFinancialFinalizePlan.mockResolvedValueOnce({ issue: null, linkedEventId: "birth", postPartoRedirect: null,
+      ops: [{ table: "eventos", action: "INSERT", record: { id: "birth" } }], sanitarioAgendaV2: drafts } as never);
+    await createRegistrarFinalizeController(deps)(buildFinalizeInput());
+    expect(deps.commit.runFinalizeGesture).toHaveBeenCalledWith(expect.objectContaining({ sanitarioAgendaV2: drafts }));
+  });
+
   it("monta commit offline no trilho financeiro quando RPC não trata", async () => {
     const deps = buildControllerDeps();
     deps.tracks.isFinancialFlow.mockReturnValue(true);

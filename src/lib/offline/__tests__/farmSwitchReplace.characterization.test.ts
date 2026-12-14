@@ -25,7 +25,7 @@ vi.mock("@/lib/supabase", () => ({
 }));
 
 import { db, LOCAL_OWNERSHIP_KEY } from "../db";
-import { pullDataForFarm } from "../pull";
+import { pullDataForFarm, pullSanitarioAgendaV2 } from "../pull";
 
 const farmA = "farm-switch-a";
 const farmB = "farm-switch-b";
@@ -33,6 +33,8 @@ const farmB = "farm-switch-b";
 async function clearStores() {
   await Promise.all([
     db.state_animais.clear(),
+    db.ops_sanitario_agenda_v2.clear(),
+    db.ops_sanitario_agenda_animais_v2.clear(),
     db.queue_gestures.clear(),
     db.queue_ops.clear(),
     db.sync_pull_cursors.clear(),
@@ -156,6 +158,44 @@ describe("F24.3B1 — farm-aware replace", () => {
 
   afterEach(async () => {
     await clearStores();
+  });
+
+  it("preserva cria local de parto rejeitado durante replace", async () => {
+    await db.state_animais.put({ id: "calf-rejected", fazenda_id: farmA, status: "ativo", nome: "alteração posterior" } as never);
+    await db.queue_ops.put({ client_op_id: "birth-op", client_tx_id: "birth-tx", table: "reproduction_v1", action: "INSERT", sync_state: "REJECTED", created_at: "2026-09-21T10:00:00Z", record: { fazenda_id: farmA, detail: { tipo: "parto" }, calves: [{ id: "calf-rejected", fazenda_id: farmA }] } } as never);
+    await pullDataForFarm(farmA, ["animais"], { mode: "replace" });
+    expect(await db.state_animais.get("calf-rejected")).toMatchObject({ nome: "alteração posterior" });
+  });
+
+  it("preserva alterações posteriores da matriz cuja projeção foi rejeitada", async () => {
+    await db.state_animais.update("animal-a-synced", { nome: "alteração posterior" });
+    await db.queue_ops.put({ client_op_id: "projection-op", client_tx_id: "birth-tx", table: "animais", action: "UPDATE", sync_state: "REJECTED", created_at: "2026-09-21T10:00:00Z", reproduction_projection_event_id: "birth", record: { id: "animal-a-synced", fazenda_id: farmA, payload: {} } } as never);
+    await pullDataForFarm(farmA, ["animais"], { mode: "replace" });
+    expect((await db.state_animais.get("animal-a-synced"))?.nome).toBe("alteração posterior");
+  });
+
+  it("preserva intenção neonatal local de parto rejeitado durante replace", async () => {
+    remoteRows.byFarm.set(farmA, []);
+    const agenda = { id: "birth-agenda", fazenda_id: farmA, status: "programada", metadata: { birth_event_id: "birth" } };
+    const animal = { agenda_id: "birth-agenda", animal_id: "calf", fazenda_id: farmA, planned_status: "planejado" };
+    await db.ops_sanitario_agenda_v2.put(agenda as never);
+    await db.ops_sanitario_agenda_animais_v2.put(animal as never);
+    await db.queue_ops.put({ client_op_id: "birth-op", client_tx_id: "birth-tx", table: "reproduction_v1", action: "INSERT", sync_state: "REJECTED", created_at: "2026-09-21T10:00:00Z", record: { fazenda_id: farmA, detail: { tipo: "parto" }, event: { id: "birth" }, calves: [] }, reproduction_local_agendas: [{ agenda, animal, queueOp: null }] } as never);
+    await pullDataForFarm(farmA, ["sanitario_agenda_v2", "sanitario_agenda_animais_v2"], { mode: "replace" });
+    expect(await db.ops_sanitario_agenda_v2.get("birth-agenda")).toMatchObject(agenda);
+    expect(await db.ops_sanitario_agenda_animais_v2.get(["birth-agenda", "calf"])).toMatchObject(animal);
+  });
+
+  it("preserva intenção neonatal local após confirmação do parto no pull sanitário produtivo", async () => {
+    remoteRows.byFarm.set(farmA, []);
+    const agenda = { id: "birth-local-only", fazenda_id: farmA, status: "programada", metadata: { birth_event_id: "birth-confirmed" } };
+    const animal = { agenda_id: agenda.id, animal_id: "calf-confirmed", fazenda_id: farmA, planned_status: "planejado" };
+    await db.ops_sanitario_agenda_v2.put(agenda as never);
+    await db.ops_sanitario_agenda_animais_v2.put(animal as never);
+    await db.queue_ops.clear(); // O comando de parto já foi confirmado e removido da fila.
+    await pullSanitarioAgendaV2(farmA);
+    expect(await db.ops_sanitario_agenda_v2.get(agenda.id)).toMatchObject(agenda);
+    expect(await db.ops_sanitario_agenda_animais_v2.get([agenda.id, animal.animal_id])).toMatchObject(animal);
   });
 
   it("preserva dados e pending da outra fazenda no ciclo A -> B -> A", async () => {

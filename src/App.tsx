@@ -1,6 +1,8 @@
 import { Suspense, lazy } from "react";
 import PastoDetalhe from "./pages/PastoDetalhe";
 import AnimalDetalhe from "./pages/AnimalDetalhe";
+import AnimalPosParto from "./pages/AnimalPosParto";
+import AnimalCriaInicial from "./pages/AnimalCriaInicial";
 import {
   createBrowserRouter,
   Route,
@@ -21,8 +23,6 @@ const AnimaisImportar = lazy(() => import("./pages/AnimaisImportar"));
 const AnimalNovo = lazy(() => import("./pages/AnimalNovo"));
 const AnimalEditar = lazy(() => import("./pages/AnimalEditar"));
 const AnimalReproducao = lazy(() => import("./pages/AnimalReproducao"));
-const AnimalPosParto = lazy(() => import("./pages/AnimalPosParto"));
-const AnimalCriaInicial = lazy(() => import("./pages/AnimalCriaInicial"));
 const AnimalSimulacao = lazy(() => import("./pages/AnimalSimulacao"));
 const AnimaisTransicoes = lazy(() => import("./pages/AnimaisTransicoes"));
 const Lotes = lazy(() => import("./pages/Lotes"));

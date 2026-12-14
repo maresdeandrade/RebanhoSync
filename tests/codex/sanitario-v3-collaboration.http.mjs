@@ -174,6 +174,33 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
         const excluded=await api('/functions/v1/sync-batch',outsider.token,'POST',envelope);
         assert.equal(excluded.status,403);
       });
+      await t.test('a projeção do parto não sobrepõe manejo reprodutivo posterior', async () => {
+        const bull = randomUUID(), cow = animals[1], birth = randomUUID(), birthTx = randomUUID();
+        sql(`insert into public.animais(id,fazenda_id,identificacao,sexo,status,habilitado_monta) values('${bull}','${farm}','J12 race bull','M','ativo',true);`);
+        const send = async (tx, op) => api('/functions/v1/sync-batch',owner.token,'POST',{ client_id:'j12-http-device', fazenda_id:farm, client_tx_id:tx, ops:[op] });
+        const command = (tx,id,date,detail) => ({ domain:'reproduction_v1', command:'apply_reproduction', contract_version:1, fazenda_id:farm, client_tx_id:tx, client_op_id:randomUUID(),
+          event:{id,animal_id:cow,occurred_at:`${date}T15:00:00.000Z`,payload:{occurrence_precision:'day',occurrence_date:date}}, detail });
+        const serviceId=randomUUID(), serviceTx=randomUUID();
+        assert.equal((await send(serviceTx,command(serviceTx,serviceId,'2025-07-22',{tipo:'IA',macho_id:bull,payload:{schema_version:1}}))).data.results?.[0]?.status,'APPLIED');
+        const birthOp=command(birthTx,birth,'2026-05-01',{tipo:'parto',payload:{schema_version:1,episode_evento_id:serviceId,data_parto_real:'2026-05-01',numero_crias:1,resultados_crias:['natimorto']}});
+        birthOp.calves=[];
+        assert.equal((await send(birthTx,birthOp)).data.results?.[0]?.status,'APPLIED');
+        const revision=Number(sql(`select revision from public.animais where id='${cow}'`));
+        const laterTx=randomUUID();
+        assert.equal((await send(laterTx,command(laterTx,randomUUID(),'2026-06-20',{tipo:'IA',macho_id:bull,payload:{schema_version:1}}))).data.results?.[0]?.status,'APPLIED');
+        const projectionId=randomUUID();
+        const result=await send(birthTx,{client_op_id:projectionId,table:'animais',action:'UPDATE',expected_revision:revision,
+          record:{id:cow,fazenda_id:farm,client_tx_id:birthTx,client_op_id:projectionId,client_id:'j12-http-device',client_recorded_at:new Date().toISOString(),payload:{taxonomy_facts:{schema_version:1,prenhez_confirmada:false,data_ultimo_parto:'2026-05-01'}}}});
+        assert.equal(result.status,200);
+        assert.equal(result.data.results?.[0]?.status,'CONFLICT',JSON.stringify(result.data));
+        assert.equal(result.data.results?.[0]?.reason_code,'REPRODUCTION_PROJECTION_STALE');
+        const history=await api(`/rest/v1/eventos?select=id&fazenda_id=eq.${farm}&animal_id=eq.${cow}&dominio=eq.reproducao&deleted_at=is.null&order=id.asc`,owner.token);
+        assert.equal(history.status,200);
+        const retry=await send(birthTx,{client_op_id:projectionId,table:'animais',action:'UPDATE',expected_revision:revision,
+          record:{id:cow,fazenda_id:farm,client_tx_id:birthTx,client_op_id:projectionId,client_id:'j12-http-device',client_recorded_at:new Date().toISOString(),payload:{taxonomy_facts:{schema_version:1,data_ultimo_parto:'2026-05-01'},__reproduction_history_ids:history.data.map(row=>row.id)}}});
+        assert.equal(retry.data.results?.[0]?.status,'APPLIED',JSON.stringify(retry.data));
+        assert.equal(sql(`select payload ? '__reproduction_history_ids' from public.animais where id='${cow}'`),'f');
+      });
       await t.test('J11 Dexie queue through real HTTP and reconciliation', () => {
         runOwner.dependency(1);
         let finished = false;

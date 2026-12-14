@@ -1,9 +1,11 @@
+/** @vitest-environment jsdom */
 import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase", () => ({ supabase: { rpc: vi.fn() } }));
 import { db } from "../db";
 import { recordReproductionResults, reconcileReproductionForFarm, verifyReproductionSnapshot } from "../reproductionReconciliation";
 import { supabase } from "@/lib/supabase";
+import { createGesture, retryRejectedOperation } from "../ops";
 import type { Gesture, Operation, SyncOperationResult } from "../types";
 
 const farm = "farm", tx = "tx", opId = "op", eventId = "event";
@@ -38,6 +40,16 @@ describe("reproductive command acknowledgement", () => {
     expect((await db.queue_ops.get(opId))?.sync_state).toBe("RETRYABLE");
     expect(await db.sync_reconcile_obligations.count()).toBe(0);
   });
+
+  it("prefere recibo aplicado ao receber confirmação concorrente após rejeição", async () => {
+    await recordReproductionResults(gesture, [op], [{ op_id: opId, status: "REJECTED", operation_identity: identity }]);
+    await recordReproductionResults(gesture, [op], [applied]);
+    expect((await db.queue_ops.get(opId))?.reproduction_result).toEqual(applied);
+    await recordReproductionResults(gesture, [op], [{ op_id: opId, status: "REJECTED", operation_identity: identity }]);
+    expect((await db.queue_ops.get(opId))?.reproduction_result).toEqual(applied);
+    await recordReproductionResults(gesture, [op], [{ op_id: opId, status: "RETRYABLE" }]);
+    expect(await db.queue_ops.get(opId)).toMatchObject({ reproduction_result: applied, sync_state: "RECONCILE" });
+  });
   it("rejects a mismatched receipt without changing the queue", async () => {
     await expect(recordReproductionResults(gesture, [op], [{ ...applied, operation_identity: { ...identity, event_id: "other" } }])).rejects.toThrow("REPRODUCTION_RECEIPT_IDENTITY_MISMATCH");
     expect((await db.queue_ops.get(opId))?.sync_state).toBe("PENDING");
@@ -62,6 +74,35 @@ describe("reproductive command acknowledgement", () => {
     expect(await db.event_eventos_reproducao.get(eventId)).toMatchObject({ evento_id: eventId, tipo: "IA" });
     expect((await db.queue_gestures.get(tx))?.status).toBe("DONE");
     expect(await db.sync_reconcile_obligations.count()).toBe(0);
+  });
+  it("recupera aplicação concorrente observada depois de rejeição do mesmo comando", async () => {
+    await recordReproductionResults(gesture, [op], [{ op_id: opId, status: "REJECTED", operation_identity: identity }]);
+    const { domain: _domain, command: _command, ...command } = op.record;
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: { fazenda_id: farm, animal: { id: "cow", fazenda_id: farm }, evento: { id: eventId, fazenda_id: farm, animal_id: "cow", dominio: "reproducao", payload: {} }, detalhe: { evento_id: eventId, fazenda_id: farm, tipo: "IA", macho_id: "bull", payload: {} }, recibo: { command, receipt: { ...identity, status: "APPLIED" } } }, error: null } as never);
+    await reconcileReproductionForFarm(farm);
+    expect(await db.queue_ops.get(opId)).toBeUndefined();
+    expect((await db.queue_gestures.get(tx))?.operation_results?.[0]).toMatchObject({ status: "APPLIED", matched: true, canonical_result: { ...identity, status: "APPLIED" } });
+  });
+  it("não adota recibo concorrente de outro comando", async () => {
+    await recordReproductionResults(gesture, [op], [{ op_id: opId, status: "CONFLICT", operation_identity: identity }]);
+    const { domain: _domain, command: _command, ...command } = op.record;
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: { fazenda_id: farm, animal: { id: "cow", fazenda_id: farm }, evento: { id: eventId, fazenda_id: farm, animal_id: "cow", dominio: "reproducao", payload: {} }, detalhe: { evento_id: eventId, fazenda_id: farm, tipo: "IA", macho_id: "bull", payload: {} }, recibo: { command: { ...command, detail: { ...command.detail, macho_id: "other" } }, receipt: { ...identity, status: "APPLIED" } } }, error: null } as never);
+    await expect(reconcileReproductionForFarm(farm)).rejects.toThrow("REPRODUCTION_RECEIPT_UNOBSERVED");
+    expect((await db.queue_ops.get(opId))?.sync_state).toBe("RECONCILE");
+  });
+  it("preserva alteração posterior da cria ao confirmar o parto remoto", async () => {
+    const calf = { id: "calf", fazenda_id: farm, client_op_id: "calf-op", client_tx_id: tx, payload: { birth_event_id: eventId } };
+    const birthOp = { ...op, record: { ...op.record, detail: { tipo: "parto", payload: { numero_crias: 1, resultados_crias: ["vivo"] } }, calves: [calf] },
+      reproduction_local_calves: [{ table: "animais", action: "INSERT", client_op_id: "calf-op", client_tx_id: tx, created_at: "2026-01-01", record: calf }] } as Operation;
+    await db.queue_ops.put(birthOp);
+    await db.state_animais.put({ ...calf, nome: "nome posterior" } as never);
+    await recordReproductionResults(gesture, [birthOp], [applied]);
+    const { domain: _domain, command: _command, ...command } = birthOp.record;
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: { fazenda_id: farm, animal: { id: "cow", fazenda_id: farm },
+      evento: { id: eventId, fazenda_id: farm, animal_id: "cow", dominio: "reproducao", payload: {} },
+      detalhe: { evento_id: eventId, fazenda_id: farm, ...birthOp.record.detail }, recibo: { command, receipt: { ...identity, status: "APPLIED" } } }, error: null } as never);
+    await reconcileReproductionForFarm(farm);
+    expect((await db.state_animais.get("calf"))?.nome).toBe("nome posterior");
   });
   it("keeps the ACK and obligation if the snapshot is incomplete", async () => {
     await recordReproductionResults(gesture, [op], [applied]);
@@ -172,6 +213,56 @@ describe("reproductive command acknowledgement", () => {
     expect(await db.ops_sanitario_agenda_v2.get("agenda")).toBeUndefined();
     expect(await db.ops_sanitario_agenda_animais_v2.get(["agenda", "calf"])).toBeUndefined();
     expect((await db.queue_gestures.get(tx))?.status).toBe("REJECTED");
+  });
+  it("preserva cria inesperada em comando que não é parto e exige revisão", async () => {
+    const calf = { table: "animais", action: "INSERT", client_op_id: "calf-op", client_tx_id: tx, created_at: "2026-01-01",
+      record: { id: "calf", fazenda_id: farm, client_op_id: "calf-op", client_tx_id: tx } } as Operation;
+    await db.state_animais.put(calf.record as never);
+    await db.queue_ops.update(opId, { reproduction_local_calves: [calf] });
+    const updated = (await db.queue_ops.get(opId))!;
+    await recordReproductionResults(gesture, [updated], [{ op_id: opId, status: "REJECTED", operation_identity: identity }]);
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: { fazenda_id: farm, animal: { id: "cow", fazenda_id: farm }, evento: null, detalhe: null, recibo: null }, error: null } as never);
+    await expect(reconcileReproductionForFarm(farm)).rejects.toThrow("REPRODUCTION_AUXILIARY_RECONCILIATION_REQUIRED");
+    expect(await db.state_animais.get("calf")).toBeDefined();
+  });
+  it("preserva parto e cria materializados quando o servidor rejeita o fato", async () => {
+    await db.queue_ops.clear(); await db.queue_gestures.clear();
+    const birthTx = await createGesture(farm, [
+      { table: "eventos", action: "INSERT", record: { id: "birth-local", animal_id: "cow", dominio: "reproducao", occurred_at: "2026-05-01T15:00:00Z", payload: {} } },
+      { table: "eventos_reproducao", action: "INSERT", record: { evento_id: "birth-local", tipo: "parto", payload: { numero_crias: 1, resultados_crias: ["vivo"] } } },
+      { table: "animais", action: "INSERT", record: { id: "calf-local", identificacao: "calf-local", sexo: "F", status: "ativo", mae_id: "cow", payload: { birth_event_id: "birth-local" } } },
+    ]);
+    const birthOp = (await db.queue_ops.where("client_tx_id").equals(birthTx).toArray())[0];
+    const birthGesture = (await db.queue_gestures.get(birthTx))!;
+    const birthIdentity = { fazenda_id: farm, client_tx_id: birthTx, client_op_id: birthOp.client_op_id, event_id: "birth-local" };
+    await recordReproductionResults(birthGesture, [birthOp], [{ op_id: birthOp.client_op_id, status: "REJECTED", operation_identity: birthIdentity }]);
+    expect((await db.queue_rejections.toArray()).filter(item => item.client_op_id === birthOp.client_op_id)).toHaveLength(1);
+    await recordReproductionResults(birthGesture, [birthOp], [{ op_id: birthOp.client_op_id, status: "REJECTED", operation_identity: birthIdentity }]);
+    expect((await db.queue_rejections.toArray()).filter(item => item.client_op_id === birthOp.client_op_id)).toHaveLength(1);
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: { fazenda_id: farm, animal: { id: "cow", fazenda_id: farm }, evento: null, detalhe: null, recibo: null }, error: null } as never);
+    await reconcileReproductionForFarm(farm);
+    db.close(); await db.open();
+    expect(await db.state_animais.get("calf-local")).toBeDefined();
+    expect(await db.event_eventos.get("birth-local")).toBeDefined();
+    expect((await db.queue_ops.get(birthOp.client_op_id))?.sync_state).toBe("REJECTED");
+    const rejections = (await db.queue_rejections.toArray()).filter(item => item.client_op_id === birthOp.client_op_id);
+    expect(rejections.length).toBe(1);
+    const rejection = rejections[0];
+    await retryRejectedOperation(rejection);
+    expect(await db.queue_ops.get(birthOp.client_op_id)).toMatchObject({ sync_state: "PENDING", record: birthOp.record });
+    expect((await db.queue_ops.get(birthOp.client_op_id))?.reproduction_result).toBeUndefined();
+    expect(await db.state_animais.get("calf-local")).toBeDefined();
+    await expect(retryRejectedOperation(rejection)).rejects.toThrow("REJECTED_OPERATION_ALREADY_QUEUED");
+    const retried = (await db.queue_ops.get(birthOp.client_op_id))!;
+    const receipt = { ...birthIdentity, status: "APPLIED" };
+    await recordReproductionResults((await db.queue_gestures.get(birthTx))!, [retried], [{ op_id: birthOp.client_op_id, status: "APPLIED", operation_identity: birthIdentity, canonical_result: receipt }]);
+    const { domain: _domain, command: _command, ...command } = retried.record;
+    vi.mocked(supabase.rpc).mockResolvedValue({ data: { fazenda_id: farm, animal: { id: "cow", fazenda_id: farm },
+      evento: { ...retried.record.event, fazenda_id: farm, dominio: "reproducao" },
+      detalhe: { ...retried.record.detail, evento_id: "birth-local", fazenda_id: farm }, recibo: { command, receipt } }, error: null } as never);
+    await reconcileReproductionForFarm(farm);
+    expect(await db.queue_ops.get(birthOp.client_op_id)).toBeUndefined();
+    expect(await db.state_animais.get("calf-local")).toBeDefined();
   });
   it("preserves neonatal effects if a later operation appears while the snapshot is fetched", async () => {
     const agenda = { id: "agenda", fazenda_id: farm, client_tx_id: tx, metadata: { birth_event_id: eventId }, status: "programada", revision: 0 };

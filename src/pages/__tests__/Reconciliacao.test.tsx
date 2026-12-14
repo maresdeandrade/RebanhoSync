@@ -10,6 +10,7 @@ import Reconciliacao from "@/pages/Reconciliacao";
 import { getRejectionStats, listRejections, appendRejectionReview } from "@/lib/offline/rejections";
 import { retryRejectedOperation } from "@/lib/offline/ops";
 import { db } from "@/lib/offline/db";
+import { showError } from "@/utils/toast";
 import type { Gesture } from "@/lib/offline/types";
 
 vi.mock("@/hooks/useAuth");
@@ -353,6 +354,39 @@ describe("Reconciliacao page", () => {
     fireEvent.click(within(dialog).getByRole("checkbox", { name: /não há ação operacional pendente/i }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Marcar como revisada" }));
     await waitFor(() => expect(appendRejectionReview).toHaveBeenCalledWith("farm-1", "rej-1", "reviewed", "Conflito examinado", true));
+  });
+
+  it("informa preservação do parto e permite reenviar a identidade original", async () => {
+    vi.mocked(db.queue_ops.where).mockReturnValueOnce({ anyOf: () => ({ toArray: async () => [{
+      client_op_id: "op-birth", client_tx_id: "tx-birth", table: "reproduction_v1", action: "INSERT", sync_state: "REJECTED", record: { detail: { tipo: "parto" } },
+    }] }) } as never);
+    mockedListRejections.mockResolvedValue({ items: [{ id: 3, fazenda_id: "farm-1", client_tx_id: "tx-birth", client_op_id: "op-birth", table: "reproduction_v1", action: "INSERT", reason_code: "REPRODUCTION_BIRTH_IDENTITY_CONFLICT", reason_message: "Conflito de identidade", created_at: "2026-10-15T00:00:00Z" }], nextCursor: undefined });
+    render(<MemoryRouter><Reconciliacao /></MemoryRouter>);
+    await screen.findByText("Conflito de identidade");
+    fireEvent.click(screen.getByRole("button", { name: "Ver detalhes" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Parto, crias e agendas permanecem neste aparelho/)).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Re-enfileirar" }));
+    await waitFor(() => expect(mockedRetryRejectedOperation).toHaveBeenCalledWith(expect.objectContaining({ client_op_id: "op-birth" })));
+  });
+
+  it("permite conferir e reenviar projeção superada por manejo posterior", async () => {
+    vi.mocked(db.queue_ops.where).mockReturnValueOnce({ anyOf: () => ({ toArray: async () => [{ client_op_id: "op-projection", client_tx_id: "tx-birth", table: "animais", action: "UPDATE", sync_state: "REJECTED", reproduction_projection_event_id: "birth", record: {} }] }) } as never);
+    mockedListRejections.mockResolvedValue({ items: [{ id: 5, fazenda_id: "farm-1", client_tx_id: "tx-birth", client_op_id: "op-projection", table: "animais", action: "UPDATE", reason_code: "REPRODUCTION_PROJECTION_STALE", reason_message: "Manejo posterior", created_at: "2026-10-15T00:00:00Z" }], nextCursor: undefined });
+    render(<MemoryRouter><Reconciliacao /></MemoryRouter>);
+    await screen.findByText("Manejo posterior");
+    fireEvent.click(screen.getByRole("button", { name: "Re-enfileirar" }));
+    await waitFor(() => expect(mockedRetryRejectedOperation).toHaveBeenCalledWith(expect.objectContaining({ client_op_id: "op-projection" })));
+  });
+
+  it("explica conflito de campos sem prometer reenvio", async () => {
+    vi.mocked(db.queue_ops.where).mockReturnValueOnce({ anyOf: () => ({ toArray: async () => [{ client_op_id: "op-projection", client_tx_id: "tx-birth", table: "animais", action: "UPDATE", sync_state: "REJECTED", reproduction_projection_event_id: "birth", record: {} }] }) } as never);
+    mockedListRejections.mockResolvedValue({ items: [{ id: 4, fazenda_id: "farm-1", client_tx_id: "tx-birth", client_op_id: "op-projection", table: "animais", action: "UPDATE", reason_code: "STATE_REVISION_CONFLICT", reason_message: "Revisão divergente", created_at: "2026-10-15T00:00:00Z" }], nextCursor: undefined });
+    mockedRetryRejectedOperation.mockRejectedValueOnce(new Error("REPRODUCTION_PROJECTION_FIELD_CONFLICT"));
+    render(<MemoryRouter><Reconciliacao /></MemoryRouter>);
+    await screen.findByText("Revisão divergente");
+    fireEvent.click(screen.getByRole("button", { name: "Re-enfileirar" }));
+    await waitFor(() => expect(showError).toHaveBeenCalledWith("A matriz foi alterada nos mesmos campos. Revise o histórico e as alterações antes de continuar."));
   });
 
   it("informa preservação factual sanitária e oferece o retry público", async () => {

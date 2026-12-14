@@ -262,6 +262,13 @@ async function appendEventoAnimais(
   }
 }
 
+function isPreservedBirth(operation: Operation) {
+  return operation.table === "reproduction_v1" && operation.record.detail?.tipo === "parto" && !operation.record.event?.corrige_evento_id;
+}
+function isPreservedBirthProjection(operation: Operation) {
+  return operation.table === "animais" && operation.action === "UPDATE" && Boolean(operation.reproduction_projection_event_id);
+}
+
 async function getPendingFactualEventIds(
   reconciled = new Set<string>() as ReadonlySet<string>,
 ) {
@@ -270,7 +277,7 @@ async function getPendingFactualEventIds(
     operations
       .filter(
         (operation) =>
-          (operation.sync_state !== "REJECTED" ||
+          (operation.sync_state !== "REJECTED" || isPreservedBirth(operation) ||
             isSanitaryEvidenceOperation(operation)) &&
           !reconciled.has(operation.client_op_id),
       )
@@ -366,7 +373,8 @@ async function getPendingRecordIds(
     if (isRejectedSanitaryRescheduleConflict(operation)) continue;
     if (
       (operation.sync_state === "REJECTED" &&
-        !sanitaryTransactions.has(operation.client_tx_id)) ||
+        !sanitaryTransactions.has(operation.client_tx_id) &&
+        !isPreservedBirth(operation) && !isPreservedBirthProjection(operation)) ||
       reconciled.has(operation.client_op_id)
     )
       continue;
@@ -504,6 +512,17 @@ function getOperationCandidates(
     ...getPendingCommercialPurchaseRecords(operation),
     ...getPendingCommercialOperationRecords(operation),
   ];
+  if (operation.table === "reproduction_v1") {
+    if (operation.record.event && typeof operation.record.event === "object") candidates.push({ table: "eventos", record: operation.record.event });
+    if (operation.record.detail && typeof operation.record.detail === "object") candidates.push({ table: "eventos_reproducao", record: operation.record.detail });
+    for (const calf of Array.isArray(operation.record.calves) ? operation.record.calves : []) {
+      if (calf && typeof calf === "object" && !Array.isArray(calf)) candidates.push({ table: "animais", record: calf });
+    }
+    for (const item of operation.reproduction_local_agendas ?? []) {
+      candidates.push({ table: "sanitario_agenda_v2", record: { ...item.agenda } });
+      candidates.push({ table: "sanitario_agenda_animais_v2", record: { ...item.animal } });
+    }
+  }
   const eventId = getSanitarioPendingEventId(operation);
   candidates.push(...getPendingPlanningRecords(operation, legacyFarmId));
 
@@ -547,7 +566,7 @@ async function getPendingLocalRecordKeys(storesToUpdate: StoreUpdate[]) {
   for (const operation of operations) {
     if (
       operation.sync_state === "REJECTED" &&
-      !sanitaryTransactions.has(operation.client_tx_id)
+      !sanitaryTransactions.has(operation.client_tx_id) && !isPreservedBirth(operation) && !isPreservedBirthProjection(operation)
     )
       continue;
     for (const candidate of getOperationCandidates(operation)) {

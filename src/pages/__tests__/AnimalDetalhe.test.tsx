@@ -405,6 +405,14 @@ describe("AnimalDetalhe", () => {
       </MemoryRouter>,
     );
 
+  it("identifica a lactação inferida como estimativa", () => {
+    const birthDate = new Date(Date.now() - 5 * 86_400_000).toISOString().slice(0, 10);
+    setupMockLiveQuery({ animal: makeAnimal({ id: "animal-1", identificacao: "Matriz", sexo: "F" }), eventos: [makeReproEvento({ id: "birth", tipo: "parto", occurredAt: `${birthDate}T15:00:00.000Z`, payload: { data_parto_real: birthDate } })] });
+    renderDetail();
+    expect(screen.getByText("Lactação estimada")).toBeVisible();
+    expect(screen.queryByText("Em lactação")).not.toBeInTheDocument();
+  });
+
   it("distingue aquisição carregando, vazia e com erro", () => {
     const responses: MockLiveQueryResponses = {
       animal: makeAnimal({ id: "animal-1", identificacao: "C3", sexo: "F" }),
@@ -435,6 +443,17 @@ describe("AnimalDetalhe", () => {
     expect(
       screen.getByText("Não foi possível carregar a aquisição local."),
     ).toBeVisible();
+  });
+
+  it("mostra os resultados factuais de parto misto no histórico", async () => {
+    setupMockLiveQuery({ animal: makeAnimal({ id: "animal-1", identificacao: "Matriz", sexo: "F" }), eventos: [
+      makeReproEvento({ id: "birth-mixed", tipo: "parto", occurredAt: "2026-05-01T15:00:00Z", payload: {
+        numero_crias: 2, resultados_crias: ["vivo", "natimorto"], detalhes_natimortos: [{ ordem: 2, sexo: "M" }],
+      } }),
+    ] });
+    renderDetail();
+    await userEvent.setup().click(screen.getByRole("tab", { name: "Histórico" }));
+    expect(screen.getByText("Vivos: 1 · Natimortos: 1 · Natimorto 2: macho")).toBeVisible();
   });
 
   it("histórico geral não apresenta simulação como venda executada", async () => {

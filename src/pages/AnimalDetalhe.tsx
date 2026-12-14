@@ -5,6 +5,7 @@ import { useAnimalSanitaryRestrictions } from "@/hooks/useAnimalSanitaryRestrict
 import { SanitaryRestrictionNotice } from "@/components/manejo/SanitaryRestrictionNotice";
 import { loadAnimalAcquisitionHistory } from "@/lib/comercial/animalCommercialHistory";
 import { isCommercialSimulation } from "@/lib/finance/classification";
+import { formatBirthOutcome } from "@/lib/reproduction/birthOutcome";
 import {
   getAgendaScheduleBucket,
   type AgendaScheduleBucket,
@@ -106,6 +107,7 @@ import {
 import {
   buildAnimalTaxonomyReproContextMap,
   deriveAnimalTaxonomy,
+  getAnimalTaxonomyFacts,
   getCategoriaZootecnicaAliases,
   isFemaleCanonicalReproductionEligible,
 } from "@/lib/animals/taxonomy";
@@ -2370,14 +2372,14 @@ const AnimalDetalhe = () => {
                   {taxonomySnapshot.facts.data_ultimo_parto && (
                     <Badge variant="outline">
                       Último parto:{" "}
-                      {formatDate(taxonomySnapshot.facts.data_ultimo_parto)}
+                      {formatCivilDate(taxonomySnapshot.facts.data_ultimo_parto)}
                     </Badge>
                   )}
                   {taxonomySnapshot.facts.secagem_realizada && (
                     <Badge variant="outline">Secagem realizada</Badge>
                   )}
                   {taxonomySnapshot.facts.em_lactacao && (
-                    <Badge variant="outline">Em lactação</Badge>
+                    <Badge variant="outline">{getAnimalTaxonomyFacts(animal.payload).em_lactacao === true ? "Em lactação" : "Lactação estimada"}</Badge>
                   )}
                   {taxonomySnapshot.facts.castrado && (
                     <Badge variant="outline">Castrado</Badge>
@@ -3235,6 +3237,9 @@ const AnimalDetalhe = () => {
                                   .numero_crias as number
                               }
                             </p>
+                          )}
+                          {evt.details.tipo === "parto" && formatBirthOutcome(evt.details.payload as Record<string, unknown>) && (
+                            <p>{formatBirthOutcome(evt.details.payload as Record<string, unknown>)}</p>
                           )}
                         </>
                       )}

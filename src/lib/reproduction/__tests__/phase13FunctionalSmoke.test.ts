@@ -131,6 +131,7 @@ describe("Fase 13 functional smoke", () => {
             localId: "cria-a",
             identificacao: "CRIA-A",
             sexo: "F" as const,
+            resultado: "vivo" as const,
           },
         ],
       },
@@ -156,7 +157,7 @@ describe("Fase 13 functional smoke", () => {
     expect(await db.state_animais.get("cria-a")).toMatchObject({
       fazenda_id: FARM_ID,
       mae_id: "matriz-a",
-      pai_id: "touro-a",
+      pai_id: null,
     });
     expect(countsAfterBirth).toMatchObject({
       events: 3,

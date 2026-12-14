@@ -36,9 +36,13 @@ export function CalfSanitaryAgenda({
     );
   }, [fazendaId, key]);
   if (!fazendaId) return null;
+  const localOnly = agendas?.filter((agenda) => typeof agenda?.metadata?.birth_pending_snapshot_v1 === "string").length ?? 0;
   return (
     <div className="space-y-2 rounded-lg border border-border p-4">
       <p>{agendas?.length ?? 0} atividade(s) sanitária(s) na Central.</p>
+      {localOnly > 0 && <p className="text-sm text-muted-foreground">
+        {localOnly} atividade(s) estão somente neste aparelho e aguardam a configuração da sincronização sanitária.
+      </p>}
       <p className="text-sm text-muted-foreground">
         Consulte e registre os manejos na Central Sanitária. Planejamento não
         comprova execução.

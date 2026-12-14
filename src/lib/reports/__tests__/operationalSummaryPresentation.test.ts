@@ -142,13 +142,20 @@ describe("UX14 — HTML humano e CSV canonico", () => {
       const report = reportWithCoverage(status);
       const canonical = JSON.stringify(report);
       const csv = buildOperationalSummaryCsv(report, "Fazenda UX14");
-      // Contract 04 adds exactly one zero-count pasture row to these empty fixtures.
-      // Preserve the old hash for every other byte instead of replacing golden hashes.
+      // Assert the intentional pasture and live-birth changes, then preserve the
+      // baseline hash for every other byte instead of replacing golden hashes.
       const pastureRow = "manejo;Pastagem;0";
       const csvLines = csv.split("\r\n");
       expect(csvLines.filter((line) => line === pastureRow)).toEqual([pastureRow]);
+      const liveBirthLimitation = 'metric_limitation;rebanho_entradas;"Entradas incluem compras factuais e nascimentos vivos informados; transferencias externas nao sao inferidas de estado atual."';
+      const incompleteBirths = "metric_limitation;rebanho_entradas;Ha entrada factual sem detalhe suficiente para fechar o total do periodo.";
+      expect(csvLines.filter((line) => line === liveBirthLimitation)).toEqual([liveBirthLimitation]);
+      expect(csvLines.filter((line) => line === incompleteBirths)).toEqual([incompleteBirths]);
       const csvBeforePasture = csvLines
-        .filter((line) => line !== pastureRow)
+        .filter((line) => line !== pastureRow && line !== incompleteBirths)
+        .map((line) => line === liveBirthLimitation
+          ? 'metric_limitation;rebanho_entradas;"Entradas incluem compras factuais e numero_crias factual de partos; transferencias externas nao sao inferidas de estado atual."'
+          : line)
         .join("\r\n");
       expect(createHash("sha256").update(csvBeforePasture).digest("hex")).toBe(
         BASELINE_CSV_HASHES[status],

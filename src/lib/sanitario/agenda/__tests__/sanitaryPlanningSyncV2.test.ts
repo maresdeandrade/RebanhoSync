@@ -19,6 +19,16 @@ const operation = (): Operation => ({
 });
 
 describe("ordering of manual sanitary agenda operations", () => {
+  it("waits for a queued birth before sending a later neonatal intention", () => {
+    const agenda = operation();
+    agenda.record.payload.agenda.metadata = { birth_event_id: "birth" };
+    const birth: Operation = { ...operation(), table: "reproduction_v1", record: { fazenda_id: "farm", event: { id: "birth" } } };
+    expect(hasPendingSanitaryPlanningDependencyV2(agenda, [birth])).toBe(true);
+    birth.sync_state = "REJECTED";
+    expect(hasPendingSanitaryPlanningDependencyV2(agenda, [birth])).toBe(true);
+    birth.record.fazenda_id = "other-farm";
+    expect(hasPendingSanitaryPlanningDependencyV2(agenda, [birth])).toBe(false);
+  });
   it("keeps factual execution behind its queued agenda creation or prior reschedule", () => {
     const agendaId = "agenda-1";
     const create = operation();

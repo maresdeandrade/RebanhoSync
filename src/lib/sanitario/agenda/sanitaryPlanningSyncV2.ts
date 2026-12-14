@@ -1,6 +1,8 @@
 import { getClientId } from "@/lib/offline/clientIdentity";
+import { db, LOCAL_OWNERSHIP_KEY } from "@/lib/offline/db";
 import {
   isSanitarioV2PushEnabled,
+  SANITARIO_V2_CONTRACT_VERSION,
   createSanitarioV2Identity,
   type SanitarioV2QueuedOperation,
 } from "@/lib/offline/sanitarioV2Cutover";
@@ -22,6 +24,18 @@ export function readSanitaryPlanningSyncContextV2():
     : host.split(".")[0];
   if (isSanitarioV2PushEnabled(projectRef))
     return { projectRef, clientId: getClientId() };
+}
+
+/** Birth facts remain valid even when sanitary planning cannot be queued. */
+export async function canEnqueueBirthSanitaryAgendaV2(fazendaId: string): Promise<boolean> {
+  if (!readSanitaryPlanningSyncContextV2()) return false;
+  const [owner, manifest] = await Promise.all([
+    db.local_ownership.get(LOCAL_OWNERSHIP_KEY),
+    db.sync_sanitario_v2_cutovers.get(`${fazendaId}:${SANITARIO_V2_CONTRACT_VERSION}`),
+  ]);
+  const role = owner?.verified_farms?.[fazendaId]?.role;
+  return Boolean(owner?.owner_user_id && (role === "owner" || role === "manager") &&
+    manifest?.fazenda_id === fazendaId && manifest.contract_version === SANITARIO_V2_CONTRACT_VERSION && manifest.status === "APPLIED");
 }
 
 export function buildRescheduleAgendaV2(
@@ -89,6 +103,9 @@ export function hasPendingSanitaryPlanningDependencyV2(
 ): boolean {
   const envelope = planningEnvelope(op);
   if (envelope.domain !== "sanitario_v2") return false;
+  const birthId = envelope.command === "create_agenda" ? envelope.payload?.agenda?.metadata?.birth_event_id : undefined;
+  if (typeof birthId === "string" && others.some(other => other.client_tx_id !== op.client_tx_id &&
+    other.table === "reproduction_v1" && other.record?.fazenda_id === envelope.fazenda_id && other.record?.event?.id === birthId)) return true;
   return others.some((other) => {
     if (
       other.client_tx_id === op.client_tx_id ||

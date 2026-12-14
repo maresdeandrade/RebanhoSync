@@ -4,7 +4,7 @@ import { webcrypto } from "node:crypto";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase", () => ({ supabase: { auth: { getSession: vi.fn() } } }));
 import { db } from "../db";
-import { createGesture } from "../ops";
+import { createGesture, reapplyOpLocal, retryRejectedOperation, rollbackOpLocal } from "../ops";
 import { mapOperationForSync } from "../syncWorker";
 import { assessReproductionPredecessors } from "../reproductionCommand";
 
@@ -28,6 +28,44 @@ it("materializes the event pair locally and queues one atomic command", async ()
   expect(() => mapOperationForSync(queued[0], "other-farm")).toThrow("REPRODUCTION_QUEUED_IDENTITY_MISMATCH");
   expect(await db.event_eventos.get(event)).toBeDefined();
   expect(await db.event_eventos_reproducao.get(event)).toBeDefined();
+});
+
+it("preserva alterações posteriores da matriz se a projeção do parto for rejeitada", async () => {
+  await db.state_animais.put({ id: animal, fazenda_id: farm, status: "ativo", revision: 1, nome: "antes", payload: {} } as never);
+  const tx = await createGesture(farm, [
+    { table: "eventos", action: "INSERT", record: { id: event, dominio: "reproducao", animal_id: animal, occurred_at: "2026-01-01T12:00:00Z", payload: {} } },
+    { table: "eventos_reproducao", action: "INSERT", record: { evento_id: event, tipo: "parto", payload: { numero_crias: 1, resultados_crias: ["natimorto"] } } },
+    { table: "animais", action: "UPDATE", record: { id: animal, payload: { projection: "parida" } } },
+  ]);
+  const projection = (await db.queue_ops.where("client_tx_id").equals(tx).toArray()).find(op => op.table === "animais")!;
+  await db.state_animais.update(animal, { nome: "alteração posterior", payload: { projection: "parida", nota: "posterior" } });
+  await reapplyOpLocal(projection);
+  expect((await db.state_animais.get(animal))?.nome).toBe("alteração posterior");
+  expect((await db.state_animais.get(animal))?.payload).toMatchObject({ nota: "posterior" });
+  await rollbackOpLocal(projection);
+  expect((await db.state_animais.get(animal))?.nome).toBe("alteração posterior");
+  expect(await db.event_eventos.get(event)).toBeDefined();
+  await db.queue_ops.update(projection.client_op_id, { sync_state: "REJECTED", blocked_reason: "REPRODUCTION_PROJECTION_STALE" });
+  await db.queue_gestures.update(tx, { status: "REJECTED" });
+  const rejection = { client_op_id: projection.client_op_id, client_tx_id: tx, fazenda_id: farm } as never;
+  await expect(retryRejectedOperation(rejection)).rejects.toThrow("REPRODUCTION_PROJECTION_CONTEXT_CHANGED");
+  expect((await db.state_animais.get(animal))?.payload).toMatchObject({ nota: "posterior" });
+  await db.queue_ops.update(projection.client_op_id, { blocked_reason: undefined });
+  await retryRejectedOperation(rejection);
+  expect((await db.state_animais.get(animal))?.nome).toBe("alteração posterior");
+  expect((await db.queue_ops.get(projection.client_op_id))?.sync_state).toBe("PENDING");
+});
+
+it("includes the live calf identity in the birth command rather than sending it separately", async () => {
+  const tx = await createGesture(farm, [
+    { table: "eventos", action: "INSERT", record: { id: event, dominio: "reproducao", animal_id: animal, occurred_at: "2026-01-01T12:00:00Z", payload: {} } },
+    { table: "eventos_reproducao", action: "INSERT", record: { evento_id: event, tipo: "parto", payload: { schema_version: 1, numero_crias: 1, resultados_crias: ["vivo"] } } },
+    { table: "animais", action: "INSERT", record: { id: "calf", mae_id: animal, sexo: "F", identificacao: "C", status: "ativo", origem: "nascimento", payload: { birth_event_id: event } } },
+  ]);
+  const queued = await db.queue_ops.where("client_tx_id").equals(tx).toArray();
+  expect(queued).toHaveLength(1);
+  expect(queued[0].record.calves).toMatchObject([{ id: "calf", mae_id: animal, fazenda_id: farm }]);
+  expect(await db.state_animais.get("calf")).toBeDefined();
 });
 
 it("records earlier queued commands for the same animal as durable predecessors", async () => {

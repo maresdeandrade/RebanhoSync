@@ -45,6 +45,12 @@ function createAnimal(overrides: Partial<Animal>): Animal {
 }
 
 describe("deriveAnimalTaxonomy", () => {
+  it("identifica lactação inferida como estimativa sem alterar a classificação", () => {
+    const animal = createAnimal({ data_nascimento: "2021-01-01", payload: buildAnimalTaxonomyFactsPayload({}, { data_ultimo_parto: "2026-01-01" }, "reproduction_event") });
+    const snapshot = deriveAnimalTaxonomy(animal, { now: NOW });
+    expect(snapshot.estado_produtivo_reprodutivo).toBe("lactacao");
+    expect(snapshot.display.estado_alias).toBe("Lactação estimada");
+  });
   it("classifies a young female calf as bezerra neonatal vazia", () => {
     const animal = createAnimal({
       sexo: "F",

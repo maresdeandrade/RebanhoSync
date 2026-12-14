@@ -34,10 +34,12 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", () => { throw new Error("NETWORK_FORBIDDEN"); });
   farmContext = farm;
   await establishLocalOwnership({ user: { id: "neonatal-user" } } as never);
+  await db.local_ownership.update("local-session", { verified_farms: { [farm]: { role: "owner", verified_at: now } } });
   await db.sync_sanitario_v2_cutovers.put({ key: `${farm}:${SANITARIO_V2_CONTRACT_VERSION}`, fazenda_id: farm, contract_version: SANITARIO_V2_CONTRACT_VERSION, status: "APPLIED", prepared_at: now, applied_at: now, updated_at: now } as never);
   await db.state_animais.put({ id: motherId, fazenda_id: farm, identificacao: "MAE", sexo: "F", status: "ativo", payload: {}, deleted_at: null } as Animal);
   const built = buildReproductionGesture({ fazendaId: farm, animalId: motherId, animalIdentificacao: "MAE", eventId: birthId, occurredAt: now,
-    data: { tipo: "parto", dataParto: "2026-04-01", numeroCrias: 1 } });
+    data: { tipo: "parto", dataParto: "2026-04-01", numeroCrias: 1,
+      crias: [{ localId: deterministicUuidFromText(`${birthId}:calf:1`), identificacao: "", sexo: "F", resultado: "vivo" }] } });
   await createGesture(farm, built.ops, { sanitarioAgendaV2: built.sanitarioAgendaV2, enqueueSanitarioAgendaV2: true });
   calf = (await db.state_animais.get(built.calfIds[0]))!;
   const review = buildCalfJourneyAgendaOps({ fazendaId: farm, calf, mother: { id: motherId, identificacao: "MAE" } }).sanitarioAgendaV2.filter(draft => draft.agenda.acao_sanitaria === "revisao_neonatal");

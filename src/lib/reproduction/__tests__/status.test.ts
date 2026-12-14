@@ -138,6 +138,12 @@ describe("Repro Status Calculation", () => {
     expect(status.status).toBe('PARIDA_PUERPERIO');
   });
 
+  it("reconhece puerpério imediato com relógio isolado", () => {
+    const event = createEvent("2026-05-01T15:00:00Z", "parto");
+    expect(computeReproStatus([event], new Date("2026-05-02T15:00:00Z")).status).toBe("PARIDA_PUERPERIO");
+    expect(computeReproStatus([event], new Date("2026-12-09T15:00:00Z")).status).toBe("PARIDA_ABERTA");
+  });
+
   it("should return PARIDA_ABERTA if parto > 60 days", () => {
     const today = new Date();
     const oldDate = new Date(today);

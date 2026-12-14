@@ -412,7 +412,7 @@ describe("reproduction diagnosis remote pull", () => {
     expect(await db.event_eventos.get("remote-existing-event")).toBeDefined();
   });
 
-  it("preserves pending birth calves and neonatal agendas during the generic initial pull", async () => {
+  it.each(["animais", "reproduction_v1"])("preserves pending birth calves and neonatal agendas from %s during the generic initial pull", async (table) => {
     const localCalf = calfRow("calf-pending", "cow-pending", "birth-pending");
     const localAgenda = agendaRow(
       "agenda-pending",
@@ -426,9 +426,9 @@ describe("reproduction diagnosis remote pull", () => {
         client_op_id: "pending-calf-op",
         client_tx_id: "pending-birth-tx",
         op_order: 2,
-        table: "animais",
+        table,
         action: "INSERT",
-        record: localCalf,
+        record: table === "animais" ? localCalf : { fazenda_id: "farm-1", event: { id: "birth-pending" }, calves: [localCalf] },
         created_at: now,
       },
       {
@@ -465,6 +465,7 @@ describe("reproduction diagnosis remote pull", () => {
 
   it("pulls a complete twin birth and rebuilds mother, calves and neonatal agenda", async () => {
     await seedAnimal("cow-birth");
+    await db.state_animais.update("cow-birth", { payload: { taxonomy_facts: { schema_version: 1, em_lactacao: false, secagem_realizada: true } } } as never);
     const events = [
       eventRow("service-birth", "cow-birth", "2026-01-10T10:00:00.000Z"),
       eventRow("diagnosis-birth", "cow-birth", "2026-03-01T10:00:00.000Z"),
@@ -507,8 +508,29 @@ describe("reproduction diagnosis remote pull", () => {
     expect(birthFacts).toMatchObject({
       prenhez_confirmada: false,
       data_ultimo_parto: "2026-10-20",
+      em_lactacao: false,
+      secagem_realizada: true,
     });
     expect(birthFacts).not.toHaveProperty("data_prevista_parto");
+  });
+
+  it("preserves the last birth when a later service is current", async () => {
+    await seedAnimal("cow-later-service");
+    mockRemote([
+      eventRow("service-old", "cow-later-service", "2025-01-10T10:00:00.000Z"),
+      eventRow("diagnosis-old", "cow-later-service", "2025-03-01T10:00:00.000Z"),
+      eventRow("birth-old", "cow-later-service", "2025-10-20T10:00:00.000Z"),
+      eventRow("service-new", "cow-later-service", "2026-01-10T10:00:00.000Z"),
+    ], [
+      detailRow("service-old", "cobertura", {}),
+      detailRow("diagnosis-old", "diagnostico", { resultado: "positivo", episode_evento_id: "service-old" }),
+      detailRow("birth-old", "parto", { episode_evento_id: "service-old", data_parto_real: "2025-10-20", numero_crias: 1 }),
+      detailRow("service-new", "IA", {}),
+    ]);
+    await pullReproductionDiagnosisState("farm-1");
+    expect((await db.state_animais.get("cow-later-service"))?.payload.taxonomy_facts).toMatchObject({
+      data_ultimo_parto: "2025-10-20",
+    });
   });
 
   it("pulls abortion without calf or agenda and clears the current pregnancy", async () => {

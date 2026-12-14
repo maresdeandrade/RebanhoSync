@@ -33,6 +33,7 @@ describe("buildPostPartumOps", () => {
             birth_event_id: "evento-1",
             neonatal_setup: {
               started_at: "2026-04-01T10:00:00.000Z",
+              completed_at: "2026-04-01T11:00:00.000Z",
             },
           },
         },
@@ -142,7 +143,7 @@ describe("buildPostPartumOps", () => {
     });
     expect(secondAnimalUpdate?.record.payload.neonatal_setup).toMatchObject({
       started_at: "2026-04-01T10:00:00.000Z",
-      completed_at: "2026-04-01T12:00:00.000Z",
+      completed_at: "2026-04-01T11:00:00.000Z",
     });
 
     const agendaOps = result.ops.filter((op) => op.table === "agenda_itens");

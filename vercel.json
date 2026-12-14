@@ -4,7 +4,8 @@
     "deploymentEnabled": {
       "codex/j10-movimentacao": false,
       "codex/grupo-b-consolidacao": false,
-      "codex/j11-reproducao": false
+      "codex/j11-reproducao": false,
+      "codex/j12-parto": false
     }
   },
   "headers": [

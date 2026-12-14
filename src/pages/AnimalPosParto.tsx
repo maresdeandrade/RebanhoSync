@@ -174,7 +174,7 @@ export default function AnimalPosParto() {
   const pastoById = useMemo(() => {
     return new Map((pastos ?? []).map((pasto) => [pasto.id, pasto]));
   }, [pastos]);
-  const fallbackLoteId = mother?.lote_id ?? lotes?.[0]?.id ?? null;
+  const fallbackLoteId = mother?.lote_id ?? null;
 
   useEffect(() => {
     if (!calves || calves.length === 0) return;
@@ -250,7 +250,7 @@ export default function AnimalPosParto() {
           existingAgendaItems: journeyAgendaItems ?? [],
         }, () => context.current);
       showSuccess(
-        `Execução registrada com sucesso. Pós-parto finalizado para ${calves.length} cria(s). ${
+        `Pós-parto finalizado para ${calves.length} cria(s). ${
           weighedCount > 0
             ? `${weighedCount} pesagem(ns) neonatal(is) registrada(s). `
             : ""

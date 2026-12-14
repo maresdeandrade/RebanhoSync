@@ -3,6 +3,21 @@ import { db } from "./db";
 
 export const isReproductionCommandOperation = (op: Operation) => op.table === "reproduction_v1";
 
+/** A later gesture must not reach the server before its newborn identity exists. */
+export function hasPendingBirthForOperations(ops: readonly Operation[], queued: readonly Operation[], farm: string): boolean {
+  return queued.some(birth => {
+    if (birth.table !== "reproduction_v1" || birth.record?.fazenda_id !== farm || !Array.isArray(birth.record.calves)) return false;
+    const calves = new Set(birth.record.calves.map((calf: { id?: unknown }) => calf.id).filter((id: unknown) => typeof id === "string"));
+    return ops.some(op => op.client_tx_id !== birth.client_tx_id && op.record?.fazenda_id === farm &&
+      ((op.table === "animais" && calves.has(op.record.id)) || calves.has(op.record.animal_id) ||
+        (op.table === "movement_v1" && op.record.subject_type === "animal" && calves.has(op.record.subject_id)) ||
+        (op.table === "reproduction_v1" && calves.has(op.record.event?.animal_id)) ||
+        (op.table === "sanitario_v2" && (calves.has(op.record.payload?.event?.animal_id) ||
+          (Array.isArray(op.record.payload?.event_animals) && op.record.payload.event_animals.some((item: { animal_id?: unknown }) => calves.has(item.animal_id))) ||
+          (Array.isArray(op.record.payload?.animal_ids) && op.record.payload.animal_ids.some((id: unknown) => calves.has(id)))))));
+  });
+}
+
 /** Auxiliary operations must not cross the boundary before the fact converges. */
 export function selectReproductionReadyOps(queued: readonly Operation[], ready: Operation[]): Operation[] {
   return queued.some(isReproductionCommandOperation) ? ready.filter(isReproductionCommandOperation) : ready;
@@ -47,11 +62,16 @@ export function buildReproductionCommandOperation(ops: readonly Operation[], far
   // of undefined optional fields, so receipt comparison survives a restart.
   const eventRecord = JSON.parse(JSON.stringify(event.record));
   const detailRecord = JSON.parse(JSON.stringify(detail.record));
+  const calves = ops.filter(op => op.table === "animais" && op.action === "INSERT" && op.record?.payload?.birth_event_id === event.record.id);
+  if (calves.length && (detail.record.tipo !== "parto" || event.record.corrige_evento_id || calves.some(calf =>
+    calf.record.fazenda_id !== farm || calf.record.mae_id !== event.record.animal_id || calf.client_tx_id !== event.client_tx_id ||
+    calf.record.client_tx_id !== event.client_tx_id || calf.record.client_op_id !== calf.client_op_id))) throw new Error("REPRODUCTION_CALF_IDENTITY_INVALID");
   return {
     table: "reproduction_v1", action: "INSERT", client_op_id: event.client_op_id,
     client_tx_id: event.client_tx_id, created_at: event.created_at, sync_state: "PENDING",
     record: { domain: "reproduction_v1", command: "apply_reproduction", contract_version: 1,
       fazenda_id: farm, client_op_id: event.client_op_id, client_tx_id: event.client_tx_id,
-      event: eventRecord, detail: detailRecord },
+      event: eventRecord, detail: detailRecord,
+      ...(detail.record.tipo === "parto" && !event.record.corrige_evento_id ? { calves: JSON.parse(JSON.stringify(calves.map(op => op.record))) } : {}) },
   };
 }

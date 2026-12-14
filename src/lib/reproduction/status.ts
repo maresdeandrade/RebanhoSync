@@ -96,12 +96,24 @@ function isReproductiveCorrection(event: ReproductiveProjectionEvent) {
   );
 }
 
-function resolveEffectiveHistory(events: ReproductiveProjectionEvent[]) {
+export function resolveEffectiveHistory(events: ReproductiveProjectionEvent[]) {
   const active = events.filter(
     (event) => !event.deleted_at && event.details && !event.details.deleted_at,
   );
   const byId = new Map(active.map((event) => [event.id, event]));
   const children = new Map<string, ReproductiveProjectionEvent[]>();
+  const invalidNodes = new Set<string>();
+  const allActiveById = new Map(events.filter(event => !event.deleted_at).map(event => [event.id, event]));
+  for (const event of allActiveById.values()) {
+    if (event.details && !event.details.deleted_at) continue;
+    let ancestor: ReproductiveProjectionEvent | undefined = event;
+    const seen = new Set<string>();
+    while (ancestor && !seen.has(ancestor.id)) {
+      seen.add(ancestor.id);
+      invalidNodes.add(ancestor.id);
+      ancestor = ancestor.corrige_evento_id ? allActiveById.get(ancestor.corrige_evento_id) : undefined;
+    }
+  }
   let inconsistency: ReproductiveProjectionInconsistency | null = null;
 
   for (const event of active) {
@@ -117,6 +129,8 @@ function resolveEffectiveHistory(events: ReproductiveProjectionEvent[]) {
       corrected.details!.tipo !== event.details!.tipo
     ) {
       inconsistency = "CORRECTION_CHAIN_INVALID";
+      invalidNodes.add(event.id);
+      if (corrected) invalidNodes.add(corrected.id);
       continue;
     }
     const directChildren = children.get(correctedId) ?? [];
@@ -139,25 +153,31 @@ function resolveEffectiveHistory(events: ReproductiveProjectionEvent[]) {
 
   const roots = active.filter((event) => !event.corrige_evento_id);
   const effective: ReproductiveProjectionEvent[] = [];
+  const safeEvents: ReproductiveProjectionEvent[] = [];
   for (const root of roots) {
     let current = root;
     const visited = new Set([root.id]);
+    let validChain = !invalidNodes.has(root.id);
     while (true) {
       const directChildren = children.get(current.id) ?? [];
       if (directChildren.length > 1) {
         inconsistency = "CORRECTION_CHAIN_BRANCH";
+        validChain = false;
         break;
       }
       const child = directChildren[0];
       if (!child) break;
       if (visited.has(child.id)) {
         inconsistency = "CORRECTION_CHAIN_CYCLE";
+        validChain = false;
         break;
       }
       visited.add(child.id);
+      if (invalidNodes.has(child.id)) validChain = false;
       current = child;
     }
     effective.push(current);
+    if (validChain) safeEvents.push(current);
   }
 
   const reachable = new Set<string>();
@@ -174,7 +194,7 @@ function resolveEffectiveHistory(events: ReproductiveProjectionEvent[]) {
     inconsistency ??= "CORRECTION_CHAIN_INVALID";
   }
 
-  return { events: effective, inconsistency };
+  return { events: effective, safeEvents, inconsistency };
 }
 
 export interface ReproductiveProjection {
@@ -190,6 +210,15 @@ export interface ReproductiveProjection {
   definingEventId: string | null;
   definingEventDate: string | null;
   definingEventType: ReproTipoEnum | null;
+}
+
+/** Fatos derivados do histórico efetivo, sem presumir cuidados ou lactação. */
+export function reproductiveTaxonomyPatch(projection: ReproductiveProjection) {
+  return {
+    prenhez_confirmada: projection.status === "PRENHA" ? true : projection.status === "SERVIDA" ? null : false,
+    data_prevista_parto: projection.status === "PRENHA" ? projection.dpp : null,
+    ...(projection.lastBirthDate ? { data_ultimo_parto: projection.lastBirthDate } : {}),
+  };
 }
 
 export interface AnimalReproStatus {

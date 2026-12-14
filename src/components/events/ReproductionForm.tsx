@@ -35,7 +35,8 @@ type CandidateEpisode = {
 export interface ReproductionCalfDraft {
   localId: string;
   identificacao: string;
-  sexo: "M" | "F";
+  sexo?: "M" | "F";
+  resultado?: "vivo" | "natimorto";
   nome?: string;
   especie?: AnimalSpeciesEnum;
   raca?: AnimalBreedEnum | null;
@@ -69,7 +70,7 @@ interface ReproductionFormProps {
 }
 
 function ensureCalfDraft(
-  index: number,
+  _index: number,
   current?: ReproductionCalfDraft,
 ): ReproductionCalfDraft {
   if (current) return current;
@@ -77,7 +78,6 @@ function ensureCalfDraft(
   return {
     localId: crypto.randomUUID(),
     identificacao: "",
-    sexo: index === 0 ? "F" : "M",
     nome: "",
   };
 }
@@ -133,8 +133,6 @@ export function ReproductionForm({
       .filter(
         (animal) =>
           animal.sexo === "M" &&
-          animal.status === "ativo" &&
-          animal.habilitado_monta === true &&
           (!animal.deleted_at || animal.deleted_at === null),
       )
       .toArray();
@@ -346,7 +344,10 @@ export function ReproductionForm({
                         onChange({
                           ...data,
                           tipo: "parto",
-                          dataOcorrencia: undefined,
+                          machoId: null,
+                          dataOcorrencia: data.dataParto || today,
+                          dataParto: data.dataParto || today,
+                          horaOcorrencia: undefined,
                           episodeEventoId: null,
                           episodeLinkMethod: "auto_last_open_service",
                         });
@@ -415,7 +416,7 @@ export function ReproductionForm({
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="none">Nao informado / outro</SelectItem>
-                  {machos?.map((macho) => (
+                  {machos?.filter((macho) => macho.status === "ativo" && macho.habilitado_monta === true).map((macho) => (
                     <SelectItem key={macho.id} value={macho.id}>
                       {macho.identificacao}{" "}
                       {macho.nome ? `(${macho.nome})` : ""}
@@ -543,17 +544,34 @@ export function ReproductionForm({
 
       {data.tipo === "parto" ? (
         <FormSection title="Parto e crias">
+          <div className="mb-4 space-y-2">
+            <Label htmlFor="repro-pai-confirmado">Pai confirmado para todas as crias vivas (opcional)</Label>
+            <Select value={data.machoId || "none"} onValueChange={(value) => updateField("machoId", value === "none" ? null : value)}>
+              <SelectTrigger id="repro-pai-confirmado"><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">Não informado</SelectItem>
+                {machos?.map((macho) => <SelectItem key={macho.id} value={macho.id}>{macho.identificacao}{macho.nome ? ` (${macho.nome})` : ""}</SelectItem>)}
+              </SelectContent>
+            </Select>
+          </div>
           <div className="grid gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <Label htmlFor="repro-data-parto">Data real do parto</Label>
               <Input
                 id="repro-data-parto"
                 type="date"
+                max={today}
                 value={data.dataParto || today}
                 onChange={(event) =>
-                  updateField("dataParto", event.target.value)
+                  onChange({ ...data, dataParto: event.target.value, dataOcorrencia: event.target.value })
                 }
               />
+            </div>
+
+            <div className="space-y-2">
+              <Label htmlFor="repro-hora-parto">Horário do parto (se conhecido)</Label>
+              <Input id="repro-hora-parto" type="time" value={data.horaOcorrencia ?? ""}
+                onChange={(event) => updateField("horaOcorrencia", event.target.value)} />
             </div>
 
             <div className="space-y-2">
@@ -585,6 +603,18 @@ export function ReproductionForm({
                   </p>
                 </div>
 
+                <div className="mb-4 space-y-2">
+                  <Label>Resultado do nascimento</Label>
+                  <div className="flex gap-2">
+                    {([ ["vivo", "Nasceu vivo"], ["natimorto", "Natimorto"] ] as const).map(([value, label]) => (
+                      <Button key={value} type="button" aria-pressed={cria.resultado === value} variant={cria.resultado === value ? "default" : "outline"}
+                        onClick={() => updateField("crias", (data.crias ?? []).map(item => item.localId === cria.localId ? { ...item, resultado: value } : item))}>
+                        {label}
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+                {cria.resultado === "vivo" && (
                 <div className="grid gap-3 md:grid-cols-[1fr_140px_1fr]">
                   <div className="space-y-2">
                     <Label htmlFor={`cria-identificacao-${cria.localId}`}>
@@ -612,6 +642,7 @@ export function ReproductionForm({
                     <div className="grid grid-cols-2 gap-2" id={`cria-sexo-${cria.localId}`}>
                       <Button
                         type="button"
+                        aria-pressed={cria.sexo === "F"}
                         variant={cria.sexo === "F" ? "default" : "outline"}
                         className="h-12 text-sm rounded-xl border-2"
                         onClick={() =>
@@ -629,6 +660,7 @@ export function ReproductionForm({
                       </Button>
                       <Button
                         type="button"
+                        aria-pressed={cria.sexo === "M"}
                         variant={cria.sexo === "M" ? "default" : "outline"}
                         className="h-12 text-sm rounded-xl border-2"
                         onClick={() =>
@@ -666,6 +698,21 @@ export function ReproductionForm({
                     />
                   </div>
                 </div>
+                )}
+                {cria.resultado === "natimorto" && (
+                  <fieldset className="space-y-2">
+                    <legend className="text-sm font-medium">Sexo do natimorto (se conhecido)</legend>
+                    <div className="flex gap-2">
+                      {([ ["F", "Fêmea"], ["M", "Macho"], [undefined, "Não informado"] ] as const).map(([sexo, label]) => (
+                        <Button key={label} type="button" aria-pressed={cria.sexo === sexo}
+                          variant={cria.sexo === sexo ? "default" : "outline"}
+                          onClick={() => updateField("crias", (data.crias ?? []).map(item => item.localId === cria.localId ? { ...item, sexo } : item))}>
+                          {label}
+                        </Button>
+                      ))}
+                    </div>
+                  </fieldset>
+                )}
               </div>
             ))}
           </div>

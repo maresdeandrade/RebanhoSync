@@ -5,6 +5,7 @@ import type { PullCursor, ReproTipoEnum } from "@/lib/offline/types";
 import { supabase } from "@/lib/supabase";
 import {
   rebuildReproductiveProjection,
+  reproductiveTaxonomyPatch,
   reproductiveEpisodeAfter,
   type ReproductiveProjectionEvent,
 } from "@/lib/reproduction/status";
@@ -144,6 +145,9 @@ async function getPendingReproductionIds(ignoreClientTxId?: string) {
     if (operation.client_tx_id === ignoreClientTxId) continue;
     if (operation.table === "reproduction_v1" && isRecord(operation.record?.event) && typeof operation.record.event.id === "string") {
       eventIds.add(operation.record.event.id);
+      if (Array.isArray(operation.record.calves)) {
+        for (const calf of operation.record.calves) if (isRecord(calf) && typeof calf.id === "string") animalIds.add(calf.id);
+      }
     }
     if (operation.table === "eventos" && operation.record?.dominio === "reproducao") {
       if (typeof operation.record.id === "string") {
@@ -312,30 +316,7 @@ async function rebuildReproductionCaches(animalIds: Set<string>) {
     if (projection.inconsistency && !cacheableIncompleteHistory) continue;
     const animal = await db.state_animais.get(animalId);
     if (!animal || animal.deleted_at) continue;
-    const patch = projection.status === "PRENHA"
-      ? {
-        prenhez_confirmada: true,
-        data_prevista_parto: projection.dpp,
-      }
-      : projection.status === "SERVIDA"
-      ? {
-        prenhez_confirmada: null,
-        data_prevista_parto: null,
-      }
-      : projection.status === "PARIDA_PUERPERIO" ||
-          projection.status === "PARIDA_ABERTA"
-      ? {
-        prenhez_confirmada: false,
-        data_prevista_parto: null,
-        data_ultimo_parto: projection.lastBirthDate,
-        em_lactacao: true,
-        secagem_realizada: false,
-        puberdade_confirmada: true,
-      }
-      : {
-        prenhez_confirmada: false,
-        data_prevista_parto: null,
-      };
+    const patch = reproductiveTaxonomyPatch(projection);
     await db.state_animais.update(animalId, {
       payload: buildAnimalTaxonomyFactsPayload(
         animal.payload,
