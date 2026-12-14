@@ -34,6 +34,7 @@ beforeEach(async () => {
   vi.stubGlobal("fetch", () => { throw new Error("NETWORK_FORBIDDEN"); });
   farmContext = farm;
   await establishLocalOwnership({ user: { id: "neonatal-user" } } as never);
+  await db.local_ownership.update("local-session", { verified_farms: { [farm]: { role: "owner", verified_at: now } } });
   await db.sync_sanitario_v2_cutovers.put({ key: `${farm}:${SANITARIO_V2_CONTRACT_VERSION}`, fazenda_id: farm, contract_version: SANITARIO_V2_CONTRACT_VERSION, status: "APPLIED", prepared_at: now, applied_at: now, updated_at: now } as never);
   await db.state_animais.put({ id: motherId, fazenda_id: farm, identificacao: "MAE", sexo: "F", status: "ativo", payload: {}, deleted_at: null } as Animal);
   const built = buildReproductionGesture({ fazendaId: farm, animalId: motherId, animalIdentificacao: "MAE", eventId: birthId, occurredAt: now,
