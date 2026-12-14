@@ -28,6 +28,7 @@ import {
 import { buildCommercialPurchaseQueueOperation, getPendingCommercialPurchaseRecords } from "@/lib/comercial/animalPurchaseSync";
 import { buildCommercialOperationQueueOperation, getPendingCommercialOperationRecords } from "@/lib/comercial/commercialOperationSync";
 import { normalizeAnimalIdentifier } from "@/lib/animals/registration";
+import { canEnqueueBirthSanitaryAgendaV2 } from "@/lib/sanitario/agenda/sanitaryPlanningSyncV2";
 
 export type CreateGestureDiagnostic = {
   stage: string;
@@ -462,6 +463,7 @@ export const createGesture = async (
     created_at: client_recorded_at,
   };
 
+  const reproductionSubjects = new Set(ops_input.filter(op => op.table === "eventos" && op.action === "INSERT" && op.record?.dominio === "reproducao").map(op => op.record.animal_id));
   const ops: Operation[] = ops_input.map((op, index) => {
     const client_op_id = options.clientOpIds?.[index] ?? crypto.randomUUID();
     let normalizedRecord: Record<string, unknown>;
@@ -491,6 +493,9 @@ export const createGesture = async (
       // Injeta SyncMeta no record (sem created_at/updated_at de negocio)
       record: {
         ...normalizedRecord,
+        ...(op.table === "animais" && op.action === "INSERT" && op.record?.payload?.generated_from === "evento_parto"
+          ? { created_at: client_recorded_at, updated_at: client_recorded_at } : {}),
+        ...(op.table === "animais" && op.action === "UPDATE" && reproductionSubjects.has(op.record.id) ? { updated_at: client_recorded_at } : {}),
         fazenda_id,
         client_id,
         client_op_id,
@@ -531,6 +536,14 @@ export const createGesture = async (
         created_at: client_recorded_at,
         updated_at: client_recorded_at,
       };
+      // Keep a local-only, immutable snapshot for intentions that have never
+      // entered the sanitary outbox. It is removed before creating an envelope.
+      if (!options.enqueueSanitarioAgendaV2 && draft.agenda.metadata?.birth_event_id) {
+        agenda.metadata = {
+          ...agenda.metadata,
+          birth_pending_snapshot_v1: JSON.stringify([agenda, animal]),
+        };
+      }
       const envelope = options.enqueueSanitarioAgendaV2
         ? buildCreateAgendaOperation(
             {
@@ -591,9 +604,15 @@ export const createGesture = async (
   ];
   if (ops.some(op => op.table === "eventos" && op.action === "INSERT" && op.record?.dominio === "reproducao")) {
     const reproductionCommand = buildReproductionCommandOperation(ops, fazenda_id);
+    if (reproductionCommand.record.detail?.tipo === "parto" && !reproductionCommand.record.event?.corrige_evento_id) {
+      for (const op of queueOps) if (op.table === "animais" && op.action === "UPDATE" && op.record.id === reproductionCommand.record.event.animal_id)
+        op.reproduction_projection_event_id = reproductionCommand.record.event.id;
+    }
     reproductionCommand.reproduction_local_agendas = sanitarioAgendaV2.map(({ agenda, animal, queueOp }) => ({ agenda, animal, queueOp }));
+    const calfOps = ops.filter(op => op.table === "animais" && op.action === "INSERT" && op.record?.payload?.birth_event_id === reproductionCommand.record.event.id);
+    reproductionCommand.reproduction_local_calves = calfOps;
     const detail = ops.find(op => op.table === "eventos_reproducao" && op.action === "INSERT" && op.record?.evento_id === reproductionCommand.record.event.id)!;
-    const replacement = queueOps.flatMap(op => op.client_op_id === reproductionCommand.client_op_id ? [reproductionCommand] : op.client_op_id === detail.client_op_id ? [] : [op]);
+    const replacement = queueOps.flatMap(op => op.client_op_id === reproductionCommand.client_op_id ? [reproductionCommand] : op.client_op_id === detail.client_op_id || calfOps.some(calf => calf.client_op_id === op.client_op_id) ? [] : [op]);
     queueOps.splice(0, queueOps.length, ...replacement);
     queueOps.forEach((op, index) => { op.op_order = index; });
   }
@@ -620,6 +639,8 @@ export const createGesture = async (
 
   let transactionStage = "transaction-start";
   let transactionOperationIndex: number | undefined;
+  const checkBirthSanitaryAdmission = Boolean(options.enqueueSanitarioAgendaV2 && sanitarioAgendaV2.length &&
+    ops.some(op => op.table === "eventos_reproducao" && op.action === "INSERT" && op.record.tipo === "parto"));
   await db
     .transaction(
       "rw",
@@ -628,6 +649,7 @@ export const createGesture = async (
         db.queue_ops,
         ...(options.animalDraftSubmission ? [db.local_animal_edit_drafts_v2] : []),
         ...(options.animalDraftSubmission || options.requiredOwnerUserId ? [db.local_ownership] : []),
+        ...(checkBirthSanitaryAdmission ? [db.local_ownership, db.sync_sanitario_v2_cutovers] : []),
         ...deathRejectionStores(ops),
         ...getAffectedStores(ops),
         ...getInventoryFarmContextStores(ops_input),
@@ -638,6 +660,8 @@ export const createGesture = async (
       ],
       async () => {
         transactionStage = "write-gesture";
+        if (checkBirthSanitaryAdmission && !(await canEnqueueBirthSanitaryAgendaV2(fazenda_id)))
+          throw new Error("REPRODUCTION_SANITARY_CONTEXT_CHANGED");
         const assertRequiredOwner = async () => {
           if (!options.requiredOwnerUserId) return;
           const owner = await db.local_ownership.get("local-session");
@@ -876,6 +900,7 @@ export const applyOpLocal = async (op: Operation) => {
 };
 
 export const reapplyOpLocal = async (op: Operation) => {
+  if (op.reproduction_projection_event_id && op.table === "animais" && op.action === "UPDATE") return;
   if (["sanitary_protocol_adoption_v1", "sanitary_strategic_calendar_v1"].includes(String(op.record.domain))) return;
   const localStoreName = getLocalStoreName(op.table);
   const store = db.table(localStoreName);
@@ -916,6 +941,7 @@ async function ownsDeathCancellationSnapshot(op: Operation, store: ReturnType<ty
 }
 
 export const rollbackOpLocal = async (op: Operation) => {
+  if (op.reproduction_projection_event_id && op.table === "animais" && op.action === "UPDATE") return;
   if (["sanitary_protocol_adoption_v1", "sanitary_strategic_calendar_v1"].includes(String(op.record.domain))) return;
   const { isSanitaryEvidenceOperation } = await import("./sanitaryFoundationRecovery");
   // A rejected stock projection can be rolled back without discarding its
@@ -1010,6 +1036,36 @@ function assertSanitaryRetryContract(operation: Operation) {
 export async function retryRejectedOperation(rejection: Rejection) {
   const operation = await db.queue_ops.get(rejection.client_op_id);
   if (!operation) throw new Error("REJECTED_OPERATION_NOT_AVAILABLE");
+  if (operation.reproduction_projection_event_id && operation.table === "animais" && operation.action === "UPDATE") {
+    if (operation.blocked_reason === "STATE_REVISION_CONFLICT" || operation.blocked_reason === "REPRODUCTION_PROJECTION_STALE") {
+      const { rebaseRejectedBirthProjection } = await import("./reproductionProjectionRecovery");
+      return rebaseRejectedBirthProjection(rejection);
+    }
+    return db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+      const current = await db.queue_ops.get(rejection.client_op_id);
+      const gesture = await db.queue_gestures.get(rejection.client_tx_id);
+      if (!current || !gesture || current.table !== "animais" || current.action !== "UPDATE" || current.reproduction_projection_event_id !== operation.reproduction_projection_event_id || current.client_tx_id !== rejection.client_tx_id || gesture.fazenda_id !== rejection.fazenda_id || current.record.fazenda_id !== rejection.fazenda_id)
+        throw new Error("REJECTED_OPERATION_IDENTITY_MISMATCH");
+      if (current.sync_state !== "REJECTED") throw new Error("REJECTED_OPERATION_ALREADY_QUEUED");
+      if (["STATE_REVISION_CONFLICT", "REPRODUCTION_PROJECTION_STALE"].includes(current.blocked_reason ?? "")) throw new Error("REPRODUCTION_PROJECTION_CONFLICT_REVIEW_REQUIRED");
+      await db.queue_ops.update(current.client_op_id, { sync_state: "PENDING", next_attempt_at: undefined, blocked_reason: undefined, retry_count: (current.retry_count ?? 0) + 1 });
+      await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", sync_result: undefined, completed_at: undefined, retry_count: (gesture.retry_count ?? 0) + 1, last_error: "Retry explícito da projeção do parto" });
+      return { clientTxId: gesture.client_tx_id, clientOpId: current.client_op_id };
+    });
+  }
+  if (operation.table === "reproduction_v1" && operation.record.detail?.tipo === "parto" && !operation.record.event?.corrige_evento_id) {
+    return db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+      const current = await db.queue_ops.get(rejection.client_op_id);
+      const gesture = await db.queue_gestures.get(rejection.client_tx_id);
+      if (!current || !gesture || current.table !== "reproduction_v1" || current.record.detail?.tipo !== "parto" || current.record.event?.corrige_evento_id || current.client_tx_id !== rejection.client_tx_id || gesture.fazenda_id !== rejection.fazenda_id || current.record.fazenda_id !== rejection.fazenda_id)
+        throw new Error("REJECTED_OPERATION_IDENTITY_MISMATCH");
+      if (current.sync_state !== "REJECTED" || !["REJECTED", "CONFLICT"].includes(current.reproduction_result?.status ?? ""))
+        throw new Error("REJECTED_OPERATION_ALREADY_QUEUED");
+      await db.queue_ops.update(current.client_op_id, { sync_state: "PENDING", reproduction_result: undefined, next_attempt_at: undefined, blocked_reason: undefined, retry_count: (current.retry_count ?? 0) + 1 });
+      await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", sync_result: undefined, completed_at: undefined, retry_count: (gesture.retry_count ?? 0) + 1, last_error: "Retry explícito do parto com identidade preservada" });
+      return { clientTxId: gesture.client_tx_id, clientOpId: current.client_op_id };
+    });
+  }
   const {sanitaryRetry, recovered} = await recoverRejectedSanitaryOperation(operation, rejection);
   if (recovered) return {clientTxId:operation.client_tx_id,clientOpId:operation.client_op_id};
   const isFactualCore = (op: Operation) =>

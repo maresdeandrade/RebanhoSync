@@ -64,6 +64,13 @@ beforeEach(() => vi.clearAllMocks());
 afterEach(cleanup);
 
 describe("UX13 — apresentacao inicial das matrizes", () => {
+  it("distingue nascimentos vivos e natimortos na timeline", () => {
+    show([matrix("M-TESTE")], [{ id: "birth", animal_id: "M-TESTE", fazenda_id: "farm-1", dominio: "reproducao",
+      occurred_at: "2026-05-01T15:00:00Z", deleted_at: null, observacoes: null, payload: {},
+      details: { tipo: "parto", macho_id: null, payload: { numero_crias: 2, resultados_crias: ["vivo", "natimorto"] } },
+    } as ReproEventJoined]);
+    expect(screen.getByText(/Vivos: 1 · Natimortos: 1/)).toBeVisible();
+  });
   it("mostra matrizes elegiveis mesmo sem atencao e mantem a Agenda visivel", async () => {
     const dashboard = show();
     expect(dashboard.totals.atencao).toBe(0);

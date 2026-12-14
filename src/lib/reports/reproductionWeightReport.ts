@@ -1,6 +1,7 @@
 import type { Animal, Evento, EventoPesagem, EventoReproducao } from "@/lib/offline/types";
 import {
   rebuildReproductiveProjection,
+  resolveEffectiveHistory,
   type ReproductiveProjectionEvent,
 } from "@/lib/reproduction/status";
 import type {
@@ -16,6 +17,16 @@ function getReproductiveBirthCount(detail: EventoReproducao): number | null {
   const payload = asRecord(detail.payload);
   const count = readNestedNumber(payload, "numero_crias");
   return count != null && Number.isInteger(count) && count >= 0 ? count : null;
+}
+
+function getLiveBirthCount(detail: EventoReproducao): number | null {
+  const payload = asRecord(detail.payload);
+  const total = getReproductiveBirthCount(detail);
+  if (total === 0) return 0;
+  const outcomes = payload?.resultados_crias;
+  if (total === null || !Array.isArray(outcomes) || outcomes.length !== total ||
+      outcomes.some(outcome => outcome !== "vivo" && outcome !== "natimorto")) return null;
+  return outcomes.filter(outcome => outcome === "vivo").length;
 }
 
 function buildReproductiveHistory(
@@ -92,7 +103,15 @@ export function buildReproductionReport({
   const reproductiveHistory = reproductionLoaded
     ? buildReproductiveHistory(input.eventos, reproductionDetails)
     : [];
-  const reproductiveEventsInPeriod = reproductiveHistory.filter(
+  const histories = new Map<string | null, ReproductiveProjectionEvent[]>();
+  for (const event of reproductiveHistory) {
+    const group = histories.get(event.animal_id) ?? [];
+    group.push(event);
+    histories.set(event.animal_id, group);
+  }
+  const effectiveHistories = [...histories.values()].map(resolveEffectiveHistory);
+  const historyIncomplete = effectiveHistories.some(history => history.inconsistency !== null);
+  const reproductiveEventsInPeriod = effectiveHistories.flatMap(history => history.safeEvents).filter(
     (event) =>
       !event.deleted_at &&
       getEventDateKey(event, metricTimezone.timezone) >= range.from &&
@@ -102,7 +121,7 @@ export function buildReproductionReport({
     (event) => !event.deleted_at && event.dominio === "reproducao",
   ).length;
   const reproductionMissingDetailCount = reproductionLoaded
-    ? reproductiveHistory.filter((event) => !event.details).length
+    ? reproductiveHistory.filter((event) => !event.deleted_at && (!event.details || event.details.deleted_at)).length
     : reproductionEventCount;
   const reproductiveProjections = animals
     .filter((animal) => animal.sexo === "F")
@@ -117,7 +136,7 @@ export function buildReproductionReport({
   const reproductiveCoverageStatus: "complete" | "partial" | "unavailable" =
     !reproductionLoaded
       ? "unavailable"
-      : reproductionMissingDetailCount > 0 || reproductiveInconsistencyCount > 0
+      : reproductionMissingDetailCount > 0 || reproductiveInconsistencyCount > 0 || historyIncomplete
         ? "partial"
         : "complete";
   const reproductivePeriodTypeCount = (type: EventoReproducao["tipo"]) =>
@@ -134,7 +153,13 @@ export function buildReproductionReport({
     (total, value) => total + (value ?? 0),
     0,
   );
-  const birthsComplete = birthCounts.every((value) => value !== null);
+  const birthsComplete = reproductionLoaded && reproductionMissingDetailCount === 0 && !historyIncomplete && birthCounts.every((value) => value !== null);
+  const liveBirthCounts = partoEventsInPeriod.map((event) => {
+    const detail = reproductionDetailByEventId.get(event.id);
+    return detail ? getLiveBirthCount(detail) : null;
+  });
+  const knownLiveBirthCount = liveBirthCounts.reduce((total, value) => total + (value ?? 0), 0);
+  const liveBirthsComplete = reproductionLoaded && reproductionMissingDetailCount === 0 && !historyIncomplete && liveBirthCounts.every(value => value !== null);
   const reproductiveSummary: ReproductionReportSummary = {
     matrizes: animals.filter((animal) => animal.sexo === "F").length,
     servicos:
@@ -155,6 +180,8 @@ export function buildReproductionReport({
   return {
     knownBirthCount,
     birthsComplete,
+    knownLiveBirthCount,
+    liveBirthsComplete,
     reproductiveSummary,
     reproductionLoaded,
     reproductiveCoverageStatus,

@@ -54,8 +54,9 @@ export function verifyReproductionSnapshot(farm: string, op: Operation, value: u
   const snapshot = asRow(value), animal = asRow(snapshot?.animal), event = asRow(snapshot?.evento), detail = asRow(snapshot?.detalhe), ledger = asRow(snapshot?.recibo);
   const inputEvent = asRow(op.record.event), inputDetail = asRow(op.record.detail);
   if (!snapshot || snapshot.fazenda_id !== farm || !inputEvent || !inputDetail || !animal || animal.id !== inputEvent.animal_id || animal.fazenda_id !== farm) throw new Error("REPRODUCTION_SNAPSHOT_INCOMPLETE");
-  const outcome = op.reproduction_result?.status;
-  if (outcome === "APPLIED") {
+  let outcome = op.reproduction_result?.status;
+  if (!["APPLIED", "REJECTED", "CONFLICT"].includes(String(outcome))) throw new Error("REPRODUCTION_RESULT_INVALID");
+  if (outcome === "APPLIED" || ledger) {
     const receipt = asRow(ledger?.receipt);
     const command = Object.fromEntries(Object.entries(op.record).filter(([key]) => key !== "domain" && key !== "command"));
     if (!ledger || !asRow(ledger.command) || canonicalMovementJson(ledger.command) !== canonicalMovementJson(command) ||
@@ -64,21 +65,27 @@ export function verifyReproductionSnapshot(farm: string, op: Operation, value: u
       !fieldsMatch(event, inputEvent, eventFields) ||
       !detail || detail.fazenda_id !== farm || detail.evento_id !== inputEvent.id || detail.deleted_at != null ||
       !fieldsMatch(detail, inputDetail, detailFields)) throw new Error("REPRODUCTION_RECEIPT_UNOBSERVED");
+    outcome = "APPLIED";
   } else if (!(["REJECTED", "CONFLICT"].includes(String(outcome))) || ledger || event || detail) {
     throw new Error("REPRODUCTION_IDENTITY_REVIEW_REQUIRED");
   }
-  return { animal, event, detail, outcome };
+  return { animal, event, detail, outcome, receipt: asRow(ledger?.receipt) };
 }
 
 /** Install a terminal receipt and its pull obligation atomically; ACK is not convergence. */
 export async function recordReproductionResults(gesture: Gesture, ops: Operation[], results: SyncOperationResult[]) {
-  await db.transaction("rw", [db.queue_ops, db.queue_gestures, db.sync_reconcile_obligations], async () => {
+  await db.transaction("rw", [db.queue_ops, db.queue_gestures, db.queue_rejections, db.sync_reconcile_obligations], async () => {
     const audits = (await db.queue_gestures.get(gesture.client_tx_id))?.operation_results ?? [];
     const terminal: string[] = [];
+    let retryScheduled = false;
     for (const op of ops) {
       const result = results.find(row => row.op_id === op.client_op_id);
       if (!result || result.status === "RETRYABLE") {
-        await db.queue_ops.update(op.client_op_id, { sync_state: "RETRYABLE", retry_count: (op.retry_count ?? 0) + 1, next_attempt_at: new Date(Date.now() + 5000).toISOString() });
+        const current = await db.queue_ops.get(op.client_op_id);
+        if (current && !current.reproduction_result && current.sync_state !== "REJECTED" && sameLocalValue(current.record, op.record)) {
+          await db.queue_ops.update(op.client_op_id, { sync_state: "RETRYABLE", retry_count: (current.retry_count ?? 0) + 1, next_attempt_at: new Date(Date.now() + 5000).toISOString() });
+          retryScheduled = true;
+        }
         continue;
       }
       const expected = { fazenda_id: gesture.fazenda_id, event_id: op.record.event?.id, client_op_id: op.client_op_id, client_tx_id: op.client_tx_id };
@@ -87,14 +94,22 @@ export async function recordReproductionResults(gesture: Gesture, ops: Operation
       if (!["APPLIED", "CONFLICT", "REJECTED"].includes(result.status)) throw new Error("REPRODUCTION_RESULT_INVALID");
       const receipt = result.canonical_result;
       if (result.status === "APPLIED" && (!receipt || receipt.status !== "APPLIED" || Object.entries(expected).some(([key, value]) => receipt[key] !== value))) throw new Error("REPRODUCTION_RECEIPT_IDENTITY_MISMATCH");
-      await db.queue_ops.update(op.client_op_id, { reproduction_result: op.reproduction_result ?? result, sync_state: "RECONCILE", next_attempt_at: undefined });
-      const audit = { ...result, matched: true, recorded_at: new Date().toISOString() };
+      const current = await db.queue_ops.get(op.client_op_id);
+      if (!current || !sameLocalValue(current.record, op.record)) throw new Error("REPRODUCTION_ACK_CHANGED");
+      const effectiveResult = result.status === "APPLIED" ? result : current.reproduction_result ?? result;
+      await db.queue_ops.update(op.client_op_id, { reproduction_result: effectiveResult, sync_state: "RECONCILE", next_attempt_at: undefined });
+      if (!current.reproduction_result && ["REJECTED", "CONFLICT"].includes(result.status) && op.record.detail?.tipo === "parto" && !op.record.event?.corrige_evento_id) {
+        await db.queue_rejections.add({ client_tx_id: op.client_tx_id, client_op_id: op.client_op_id, fazenda_id: gesture.fazenda_id,
+          table: op.table, action: "INSERT", reason_code: String(result.reason_code ?? result.status),
+          reason_message: result.reason_message || "O servidor rejeitou o parto; aguarde a conferência antes de reenviar.", created_at: new Date().toISOString() });
+      }
+      const audit = { ...effectiveResult, matched: true, recorded_at: new Date().toISOString() };
       const existingAudit = audits.findIndex(row => row.op_id === op.client_op_id);
       if (existingAudit < 0) audits.push(audit); else audits[existingAudit] = { ...audits[existingAudit], ...audit };
       terminal.push(op.client_op_id);
     }
     if (terminal.length) await upsertReconciliationObligations([{ fazendaId: gesture.fazenda_id, scope: "reproduction-v1", origins: [{ client_tx_id: gesture.client_tx_id, client_op_ids: terminal }] }]);
-    await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", operation_results: audits });
+    if (terminal.length || retryScheduled) await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", operation_results: audits });
   });
 }
 
@@ -117,7 +132,8 @@ export async function reconcileReproductionForFarm(farm: string) {
     for (const [index, original] of captured.ops.entries()) {
       const op = await db.queue_ops.get(original.client_op_id), snapshot = snapshots[index];
       if (!op || op.sync_state !== "RECONCILE" || !sameLocalValue(op.record, original.record) ||
-          !sameLocalValue(op.reproduction_result, original.reproduction_result) || !sameLocalValue(op.reproduction_local_agendas, original.reproduction_local_agendas)) throw new Error("REPRODUCTION_ACK_CHANGED");
+          !sameLocalValue(op.reproduction_result, original.reproduction_result) || !sameLocalValue(op.reproduction_local_agendas, original.reproduction_local_agendas) ||
+          !sameLocalValue(op.reproduction_local_calves, original.reproduction_local_calves)) throw new Error("REPRODUCTION_ACK_CHANGED");
       const eventId = String(op.record.event.id);
       const localEvent = await db.event_eventos.get(eventId), localDetail = await db.event_eventos_reproducao.get(eventId);
       if ((localEvent && (localEvent.client_tx_id !== op.client_tx_id || localEvent.fazenda_id !== farm || !fieldsMatch(localEvent as unknown as Row, { ...op.record.event, client_tx_id: op.client_tx_id }, eventFields, true))) ||
@@ -125,7 +141,23 @@ export async function reconcileReproductionForFarm(farm: string) {
       if (snapshot.outcome === "APPLIED" && snapshot.event && snapshot.detail) {
         await db.event_eventos.put(snapshot.event as never);
         await db.event_eventos_reproducao.put(snapshot.detail as never);
+        if (op.reproduction_result?.status !== "APPLIED") {
+          const gesture = await db.queue_gestures.get(op.client_tx_id);
+          const audits = gesture?.operation_results ?? [];
+          const audit = { op_id: op.client_op_id, status: "APPLIED" as const, operation_identity: { fazenda_id: farm, event_id: eventId, client_op_id: op.client_op_id, client_tx_id: op.client_tx_id }, canonical_result: snapshot.receipt as NonNullable<SyncOperationResult["canonical_result"]>, matched: true, recorded_at: new Date().toISOString() };
+          const at = audits.findIndex(row => row.op_id === op.client_op_id);
+          if (at < 0) audits.push(audit); else audits[at] = audit;
+          await db.queue_gestures.update(op.client_tx_id, { operation_results: audits });
+        }
       } else {
+        // A rejected birth is still a user-recorded fact. Keep its complete
+        // local command and effects for explicit review instead of erasing it.
+        if (op.record.detail?.tipo === "parto" && !op.record.event?.corrige_evento_id) {
+          await db.queue_ops.update(op.client_op_id, { sync_state: "REJECTED", next_attempt_at: undefined });
+          await db.queue_gestures.update(op.client_tx_id, { status: "REJECTED", sync_result: "REJECTED", completed_at: new Date().toISOString() });
+          continue;
+        }
+        if (op.reproduction_local_calves?.length) throw new Error("REPRODUCTION_AUXILIARY_RECONCILIATION_REQUIRED");
         const companions = captured.all.filter(item => item.client_tx_id === op.client_tx_id && item.client_op_id !== op.client_op_id);
         if (op.reproduction_legacy && companions.length) throw new Error("REPRODUCTION_LEGACY_EFFECT_REVIEW_REQUIRED");
         const currentCompanions = (await db.queue_ops.where("client_tx_id").equals(op.client_tx_id).toArray()).filter(item => item.client_op_id !== op.client_op_id);

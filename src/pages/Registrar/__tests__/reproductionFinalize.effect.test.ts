@@ -69,11 +69,13 @@ describe("runRegistrarReproductionFinalizeEffect", () => {
           },
         ],
         calfIds: ["calf-1"],
+        sanitarioAgendaV2: [{ animal_id: "calf-1" }] as never,
       }),
     });
 
     expect(result.issue).toBeNull();
     expect(result.eventId).toBe("evt-1");
+    expect(result.sanitarioAgendaV2).toEqual([{ animal_id: "calf-1" }]);
     expect(result.postPartoRedirect).toEqual({
       motherId: "animal-1",
       eventId: "evt-1",

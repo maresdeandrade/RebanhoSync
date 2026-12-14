@@ -325,6 +325,10 @@ export function normalizeDbError(
   | { status: "REJECTED" | "CONFLICT"; reason_code: string; reason_message: string } {
   const dbCode = error.code ?? "UNKNOWN_DB_ERROR";
 
+  if (dbCode === "23514" && error.message === "REPRODUCTION_PROJECTION_STALE" && op.table === "animais" && op.action === "UPDATE") {
+    return { status: "CONFLICT", reason_code: "REPRODUCTION_PROJECTION_STALE", reason_message: "Há manejo reprodutivo posterior; revise a projeção da matriz." };
+  }
+
   if (dbCode === "23505") {
     const constraint = extractConstraintName(error);
     const reasonCode = constraint

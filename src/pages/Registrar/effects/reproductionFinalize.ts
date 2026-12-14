@@ -3,7 +3,7 @@ import {
   deriveAnimalTaxonomy,
   isFemaleCanonicalReproductionEligible,
 } from "@/lib/animals/taxonomy";
-import type { Animal, OperationInput } from "@/lib/offline/types";
+import type { Animal, OperationInput, SanitarioAgendaCreateDraftV2 } from "@/lib/offline/types";
 import type { FarmLifecycleConfig } from "@/lib/farms/lifecycleConfig";
 import { prepareReproductionGesture } from "@/lib/reproduction/register";
 import { buildRegistrarReproducaoIneligibleIssue } from "@/pages/Registrar/helpers/finalizeGuards";
@@ -38,6 +38,7 @@ export async function runRegistrarReproductionFinalizeEffect(input: {
       eventId: string;
       ops: OperationInput[];
       postPartoRedirect: RegistrarPostPartoRedirect | null;
+      sanitarioAgendaV2: SanitarioAgendaCreateDraftV2[];
     }
 > {
   const taxonomySnapshot = deriveAnimalTaxonomy(input.animal, {
@@ -75,6 +76,7 @@ export async function runRegistrarReproductionFinalizeEffect(input: {
     issue: null,
     eventId: built.eventId,
     ops: built.ops,
+    sanitarioAgendaV2: built.sanitarioAgendaV2,
     postPartoRedirect:
       input.reproducaoData.tipo === "parto" && built.calfIds.length > 0
         ? {

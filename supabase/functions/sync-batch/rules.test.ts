@@ -149,6 +149,9 @@ describe("F24.4C/F24.4E1 — política de revisão do state", () => {
   });
 });
 describe("sync-batch rules: normalizeDbError", () => {
+  it("identifica projeção reprodutiva superada como conflito revisável", () => {
+    expect(normalizeDbError({ code: "23514", message: "REPRODUCTION_PROJECTION_STALE" }, op({ table: "animais", action: "UPDATE" }))).toMatchObject({ status: "CONFLICT", reason_code: "REPRODUCTION_PROJECTION_STALE" });
+  });
   it("maps check constraint names to deterministic reason_code", () => {
     const result = normalizeDbError(
       {

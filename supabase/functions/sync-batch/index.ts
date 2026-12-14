@@ -1814,7 +1814,7 @@ Deno.serve(async (req: Request) => {
           } else {
             results.push({
               op_id: op.client_op_id,
-              status: "REJECTED",
+              status: normalized.reason_code === "REPRODUCTION_PROJECTION_STALE" ? "CONFLICT" : "REJECTED",
               reason_code: normalized.reason_code,
               reason_message: normalized.reason_message,
             });

@@ -110,7 +110,9 @@ function withTipo(
     tipo,
     ...(tipo === "parto" ? { dataOcorrencia: undefined } : {}),
     episodeEventoId: null,
-    episodeLinkMethod: undefined,
+    episodeLinkMethod: tipo === "diagnostico" || tipo === "parto" || tipo === "aborto"
+      ? "auto_last_open_service"
+      : undefined,
   };
 }
 

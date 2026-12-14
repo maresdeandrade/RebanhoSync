@@ -21,8 +21,7 @@ import type {
 import { buildAnimalTaxonomyFactsPayload } from "@/lib/animals/taxonomy";
 import { buildUmbigoCareSanitarioAgendaV2 } from "@/lib/reproduction/calfJourney";
 import { getBirthEventId } from "@/lib/reproduction/neonatal";
-import { env } from "@/lib/env";
-import { isSanitarioV2PushEnabled } from "@/lib/offline/sanitarioV2Cutover";
+import { canEnqueueBirthSanitaryAgendaV2 } from "@/lib/sanitario/agenda/sanitaryPlanningSyncV2";
 import {
   addReproductiveDays,
   reproductiveInstantKey,
@@ -30,6 +29,7 @@ import {
   reproductiveLocalInstant,
   reproductiveEpisodeAfter,
   rebuildReproductiveProjection,
+  reproductiveTaxonomyPatch,
   type ReproductiveProjection,
   type ReproductiveProjectionEvent,
 } from "@/lib/reproduction/status";
@@ -44,6 +44,8 @@ export interface ReproductionDraftInput {
   dataPrevistaParto?: string | null;
   dataParto?: string;
   numeroCrias?: number;
+  resultadosCrias?: Array<"vivo" | "natimorto">;
+  detalhesNatimortos?: Array<{ ordem: number; sexo: "F" | "M" }>;
   crias?: ReproductionCalfDraft[];
   tecnicaLivre?: string;
   reprodutorTag?: string;
@@ -190,6 +192,8 @@ function readDraftFromFact(event: Evento, detail: EventoReproducao) {
         : undefined,
     numeroCrias:
       typeof payload.numero_crias === "number" ? payload.numero_crias : undefined,
+    resultadosCrias: Array.isArray(payload.resultados_crias) ? payload.resultados_crias : undefined,
+    detalhesNatimortos: Array.isArray(payload.detalhes_natimortos) ? payload.detalhes_natimortos : undefined,
     tecnicaLivre:
       typeof payload.tecnica_livre === "string" ? payload.tecnica_livre : undefined,
     reprodutorTag:
@@ -293,6 +297,8 @@ async function resolveCorrectionInput(
     const immutableFields: Array<keyof ReproductionDraftInput> = [
       "dataParto",
       "numeroCrias",
+      "resultadosCrias",
+      "detalhesNatimortos",
       "episodeEventoId",
       "machoId",
     ];
@@ -302,7 +308,9 @@ async function resolveCorrectionInput(
         canonicalize(input.data[field]) !== canonicalize(sourceData[field]),
     );
     if (
-      changedField ||
+      changedField || hasOwn(input.data, "crias") ||
+      (hasOwn(input.data, "dataOcorrencia") && input.data.dataOcorrencia !== sourceData.dataOcorrencia) ||
+      hasOwn(input.data, "horaOcorrencia") ||
       (input.occurredAt && input.occurredAt !== corrected.occurred_at)
     ) {
       throwReproIssue(
@@ -372,14 +380,21 @@ function buildGeneratedCalves(
   const baseIdentificacao = animalIdentificacao || animalId.slice(0, 8);
   const token = birthDate.replaceAll("-", "").slice(2);
 
+  if (!data.crias || data.crias.length !== requestedCount || data.crias.some(cria => cria.resultado !== "vivo" && cria.resultado !== "natimorto")) {
+    throwReproIssues([{ code: "REPRO_BIRTH_OUTCOME_REQUIRED", field: "crias", message: "Informe o resultado de cada nascimento." }]);
+  }
   const calfOps = Array.from(
     { length: requestedCount },
     (_, index): {
       calfId: string;
       ops: OperationInput[];
       sanitarioAgendaV2: SanitarioAgendaCreateDraftV2[];
-    } => {
+    } | null => {
       const cria = data.crias?.[index];
+      if (cria?.resultado === "natimorto") return null;
+      if (cria?.sexo !== "F" && cria?.sexo !== "M") {
+        throwReproIssues([{ code: "REPRO_CALF_SEX_REQUIRED", field: "crias", message: "Informe o sexo conhecido da cria viva." }]);
+      }
       const species = cria?.especie ?? maeEspecie;
       const breed = cria?.raca ?? maeRaca;
       if (species != null && !ANIMAL_SPECIES_OPTIONS.some(option => option.value === species)) {
@@ -390,7 +405,7 @@ function buildGeneratedCalves(
       }
       const criaId =
         cria?.localId || deterministicUuidFromText(`${eventId}:calf:${index + 1}`);
-      const sexo = cria?.sexo || (index === 0 ? "F" : "M");
+      const sexo = cria.sexo;
       const calfRecord = {
         id: criaId,
         identificacao:
@@ -416,8 +431,6 @@ function buildGeneratedCalves(
           birth_event_id: eventId,
           ordem_cria: index + 1,
         },
-        created_at: occurredAt,
-        updated_at: occurredAt,
       };
       const umbigoAgenda = buildUmbigoCareSanitarioAgendaV2({
         calf: {
@@ -449,7 +462,7 @@ function buildGeneratedCalves(
         sanitarioAgendaV2: umbigoAgenda,
       };
     },
-  );
+  ).filter((calf): calf is NonNullable<typeof calf> => calf !== null);
 
   return {
     calfIds: calfOps.map((calf) => calf.calfId),
@@ -491,12 +504,32 @@ async function resolvePartoContext(
     ]);
   }
 
+  const existingBirth = input.eventId ? await db.event_eventos_reproducao.get(input.eventId) : undefined;
+  if (input.data.machoId && !input.corrigeEventoId && !existingBirth) {
+    const sire = await db.state_animais.get(input.data.machoId);
+    const birthDate = (input.data.dataParto || occurredAt).slice(0, 10);
+    if (!sire || sire.fazenda_id !== input.fazendaId || sire.sexo !== "M" || sire.deleted_at || (sire.data_nascimento && sire.data_nascimento > birthDate)) {
+      throwReproIssue("REPRO_PARTO_SIRE_INVALID", "machoId", "O pai confirmado deve ser um macho da fazenda nascido até a data do parto.");
+    }
+  }
+
   const history = await loadReproductiveHistory(
     input.fazendaId,
     input.animalId,
     input.eventId ?? "",
   );
-  const currentProjection = rebuildReproductiveProjection(history);
+  const pending = pendingOccurrence(input, occurredAt);
+  const correctedAncestry = new Set<string>();
+  let correctedId = input.corrigeEventoId;
+  while (correctedId && !correctedAncestry.has(correctedId)) {
+    correctedAncestry.add(correctedId);
+    correctedId = history.find(event => event.id === correctedId)?.corrige_evento_id ?? null;
+  }
+  const ambiguous = history.some(event => !correctedAncestry.has(event.id) && addReproductiveDays(event.occurred_at, 0) === addReproductiveDays(occurredAt, 0) &&
+    (pending.payload.occurrence_precision === "day" || event.payload?.occurrence_precision === "day" ||
+      reproductiveInstantKey(event.occurred_at) === reproductiveInstantKey(occurredAt)));
+  if (ambiguous) throwReproIssue("REPRO_EVENT_ORDER_AMBIGUOUS", "dataOcorrencia", "A ordem dos manejos no mesmo dia não pode ser determinada.");
+  const currentProjection = rebuildReproductiveProjection(history.filter(event => reproductiveEpisodeAfter(pending, event)));
   const existingPartoDetail = input.eventId
     ? await db.event_eventos_reproducao.get(input.eventId)
     : null;
@@ -579,7 +612,7 @@ async function resolvePartoContext(
       : requestedEpisodeId
         ? "manual" as const
         : "auto_last_open_service" as const,
-    paiId: input.data.machoId ?? serviceDetail!.macho_id ?? null,
+    paiId: input.data.machoId ?? null,
     maeEspecie: mother.especie,
     maeRaca: mother.raca,
   };
@@ -904,7 +937,6 @@ async function rebuildProjectionWithPendingEvent(
 
 async function buildAnimalTaxonomyUpdateOp(
   input: BuildReproductionGestureInput,
-  occurredAt: string,
   projection: ReproductiveProjection | null,
 ): Promise<OperationInput | null> {
   const animal = await db.state_animais.get(input.animalId);
@@ -929,17 +961,10 @@ async function buildAnimalTaxonomyUpdateOp(
   }
 
   if (input.data.tipo === "parto") {
-    if (projection?.status !== "PARIDA_PUERPERIO" || !projection.lastBirthDate) {
+    if (!projection?.lastBirthDate || (projection.inconsistency && projection.inconsistency !== "PARTO_WITHOUT_EPISODE")) {
       return null;
     }
-    payload = buildAnimalTaxonomyFactsPayload(payload, {
-      prenhez_confirmada: false,
-      data_prevista_parto: null,
-      data_ultimo_parto: projection.lastBirthDate,
-      em_lactacao: true,
-      secagem_realizada: false,
-      puberdade_confirmada: true,
-    }, "reproduction_event");
+    payload = buildAnimalTaxonomyFactsPayload(payload, reproductiveTaxonomyPatch(projection), "reproduction_event");
   }
 
   if (input.data.tipo === "aborto") {
@@ -974,7 +999,6 @@ async function buildAnimalTaxonomyUpdateOp(
     record: {
       id: animal.id,
       payload,
-      updated_at: occurredAt,
     },
   };
 }
@@ -993,6 +1017,18 @@ export function buildReproductionGesture({
   maeRaca = null,
   data,
 }: BuildReproductionGestureInput): ReproductionGestureBuildResult {
+  if (data.tipo === "parto" && data.detalhesNatimortos) {
+    const outcomes = data.crias?.map(cria => cria.resultado) ?? data.resultadosCrias;
+    const orders = data.detalhesNatimortos.map(detail => detail.ordem);
+    if (!outcomes || new Set(orders).size !== orders.length || data.detalhesNatimortos.some(detail =>
+      !Number.isInteger(detail.ordem) || detail.ordem < 1 || outcomes[detail.ordem - 1] !== "natimorto" ||
+      (detail.sexo !== "F" && detail.sexo !== "M") ||
+      (data.crias?.[detail.ordem - 1]?.sexo != null && data.crias[detail.ordem - 1].sexo !== detail.sexo)) ||
+      data.crias?.some((cria, index) => cria.resultado === "natimorto" && cria.sexo != null &&
+        !data.detalhesNatimortos!.some(detail => detail.ordem === index + 1 && detail.sexo === cria.sexo))) {
+      throwReproIssues([{ code: "REPRO_STILLBORN_DETAIL_INVALID", field: "crias", message: "Confira os detalhes informados para os natimortos." }]);
+    }
+  }
   if ((data.tipo === "cobertura" || data.tipo === "IA") && !data.machoId) {
     throwReproIssues([
       {
@@ -1042,6 +1078,9 @@ export function buildReproductionGesture({
         : {}),
       data_parto_real: data.dataParto,
       numero_crias: data.numeroCrias,
+      ...(data.tipo === "parto" && (data.crias || data.resultadosCrias) ? { resultados_crias: data.crias?.map(cria => cria.resultado) ?? data.resultadosCrias } : {}),
+      ...(data.tipo === "parto" && (data.detalhesNatimortos || data.crias?.some(cria => cria.resultado === "natimorto" && cria.sexo))
+        ? { detalhes_natimortos: data.detalhesNatimortos ?? data.crias!.flatMap((cria, index) => cria.resultado === "natimorto" && cria.sexo ? [{ ordem: index + 1, sexo: cria.sexo }] : []) } : {}),
     },
   });
 
@@ -1070,6 +1109,18 @@ export async function prepareReproductionGesture(
 ) {
   await requireTenantSensitiveAccess();
   input = await resolveCorrectionInput(input);
+  if (input.data.tipo === "parto" && input.data.dataOcorrencia && input.data.dataParto && input.data.dataOcorrencia !== input.data.dataParto) {
+    throwReproIssues([{ code: "REPRO_BIRTH_DATE_MISMATCH", field: "dataParto", message: "A data do parto deve coincidir com a data do manejo." }]);
+  }
+  if (input.data.tipo === "parto" && input.data.dataOcorrencia && !input.data.dataParto && !input.corrigeEventoId) {
+    input = { ...input, data: { ...input.data, dataParto: input.data.dataOcorrencia } };
+  }
+  if (input.data.tipo === "parto" && input.data.dataParto && input.data.dataOcorrencia === undefined && !input.corrigeEventoId) {
+    const existing = input.eventId ? await db.event_eventos.get(input.eventId) : undefined;
+    const legacyReplay = existing?.fazenda_id === input.fazendaId && existing.animal_id === input.animalId &&
+      existing.payload?.occurrence_precision == null;
+    if (!legacyReplay) input = { ...input, data: { ...input.data, dataOcorrencia: input.data.dataParto } };
+  }
   let occurredAt = input.occurredAt ?? new Date().toISOString();
   if (input.data.dataOcorrencia !== undefined) {
     const date = input.data.dataOcorrencia;
@@ -1181,7 +1232,6 @@ export async function prepareReproductionGesture(
     : null;
   const taxonomyUpdateOp = await buildAnimalTaxonomyUpdateOp(
     input,
-    occurredAt,
     projection,
   );
 
@@ -1322,7 +1372,8 @@ async function resolveExistingOperation(
   );
   const sameCalves = expectedCalfOps.every((op, index) => {
     const persisted = persistedCalves[index];
-    const requestedSpecies = input.data.crias?.[index]?.especie;
+    const ordinal = Number(op.record.payload?.ordem_cria);
+    const requestedSpecies = input.data.crias?.[ordinal - 1]?.especie;
     // Legacy clients omitted species; only an explicit request participates in replay identity.
     const sameRequestedSpecies = requestedSpecies === undefined || persisted?.especie === requestedSpecies;
     return Boolean(
@@ -1382,8 +1433,7 @@ export async function registerReproductionGesture(
   }
   let enqueueSanitarioAgendaV2 = false;
   try {
-    const projectRef = new URL(env.supabaseUrl).hostname.split(".")[0] ?? "";
-    enqueueSanitarioAgendaV2 = isSanitarioV2PushEnabled(projectRef);
+    enqueueSanitarioAgendaV2 = await canEnqueueBirthSanitaryAgendaV2(input.fazendaId);
   } catch {
     enqueueSanitarioAgendaV2 = false;
   }

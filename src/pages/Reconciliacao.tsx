@@ -109,6 +109,12 @@ function readNullableId(
 }
 
 function describeRollback(action: string, operation?: Operation | null, rejection?: Rejection | null) {
+  if (operation?.reproduction_projection_event_id) {
+    return "A matriz e suas alterações locais foram preservadas; confira o estado remoto antes de reenviar a projeção.";
+  }
+  if (rejection?.table === "reproduction_v1" && operation?.record.detail?.tipo === "parto") {
+    return "Parto, crias e agendas permanecem neste aparelho. O reenvio preserva as identidades registradas.";
+  }
   if (rejection?.table === "movement_v1") {
     return "A rejeição e o resultado da movimentação foram preservados. Consulte o histórico e o estado atual antes de uma nova intenção.";
   }
@@ -136,6 +142,7 @@ function describeRejectionReasonLabel(reasonCode: string) {
 }
 
 function describeNextStep(rejection: Rejection) {
+  if (rejection.table === "reproduction_v1") return "Verifique o motivo e o estado reprodutivo da matriz antes de reenviar o registro preservado.";
   switch (rejection.reason_code) {
     case "ANTI_TELEPORTE":
       return "Refaca a movimentacao pelo fluxo atual, com origem e destino diferentes.";
@@ -143,6 +150,10 @@ function describeNextStep(rejection: Rejection) {
       return "Use um perfil com permissao para esta acao ou encaminhe para owner/manager.";
     case "INVALID_EPISODE_REFERENCE":
       return "Reabra o fluxo reprodutivo e vincule o episodio correto antes de tentar novamente.";
+    case "STATE_REVISION_CONFLICT":
+      return "O estado remoto mudou. Confira a matriz e suas alterações locais antes de corrigir a divergência.";
+    case "REPRODUCTION_PROJECTION_STALE":
+      return "Há manejo reprodutivo posterior. Reenvie para conferir o histórico e atualizar a projeção da matriz.";
     case "TAXONOMY_FACTS_SCHEMA_VERSION_REQUIRED":
     case "INVALID_TAXONOMY_FACTS_PAYLOAD":
       return "Ajuste o registro pelo fluxo suportado da UI; nao reenfileire payload manual invalido.";
@@ -153,6 +164,22 @@ function describeNextStep(rejection: Rejection) {
       return "Revise campos obrigatorios e faixas validas antes de reenfileirar.";
     default:
       return "Corrija os dados de origem e so reenfileire quando a regra estiver resolvida.";
+  }
+}
+
+function describeRetryError(error: unknown) {
+  if (!(error instanceof Error)) return "Falha ao rearmar operação rejeitada.";
+  switch (error.message) {
+    case "REPRODUCTION_PROJECTION_FIELD_CONFLICT": return "A matriz foi alterada nos mesmos campos. Revise o histórico e as alterações antes de continuar.";
+    case "REPRODUCTION_PROJECTION_COMMIT_UNKNOWN": return "Não foi possível confirmar se a tentativa anterior foi aplicada. A projeção permanece preservada para revisão.";
+    case "REPRODUCTION_PROJECTION_BIRTH_UNVERIFIED": return "Não foi possível confirmar o parto remoto. A projeção permanece preservada neste aparelho.";
+    case "REPRODUCTION_PROJECTION_CONTEXT_CHANGED": return "A fazenda ou os dados locais mudaram durante a conferência. Abra novamente a reconciliação.";
+    case "REPRODUCTION_PROJECTION_AUTH_REQUIRED": return "Entre novamente na conta para conferir a projeção da matriz.";
+    case "REPRODUCTION_PROJECTION_REMOTE_UNAVAILABLE": return "Não foi possível conferir a matriz na fazenda. Verifique a conexão e o cadastro.";
+    case "REPRODUCTION_PROJECTION_HISTORY_UNAVAILABLE": return "Não foi possível conferir todo o histórico reprodutivo. Verifique a conexão e tente novamente.";
+    case "REPRODUCTION_PROJECTION_HISTORY_INVALID": return "O histórico reprodutivo precisa ser revisado antes de atualizar a projeção.";
+    case "REPRODUCTION_PROJECTION_PENDING_HISTORY": return "Sincronize os outros manejos desta matriz antes de atualizar a projeção.";
+    default: return error.message;
   }
 }
 
@@ -589,11 +616,7 @@ function ReconciliacaoFarm({ activeFarmId }: { activeFarmId: string | null }) {
     try {
       await retryRejectedOperation(rejection);
     } catch (error) {
-      showError(
-        error instanceof Error
-          ? error.message
-          : "Falha ao rearmar operação rejeitada.",
-      );
+      showError(describeRetryError(error));
       return;
     }
     showSuccess(

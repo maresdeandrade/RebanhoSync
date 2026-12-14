@@ -58,10 +58,10 @@ function prepareHerdEvidence(
     Commercial,
     "commercialEvents" | "commercialDetailsComplete"
   >,
-  reproduction: Pick<Reproduction, "knownBirthCount" | "birthsComplete">,
+  reproduction: Pick<Reproduction, "knownLiveBirthCount" | "liveBirthsComplete">,
 ) {
   const { commercialEvents, commercialDetailsComplete } = commercial;
-  const { knownBirthCount, birthsComplete } = reproduction;
+  const { knownLiveBirthCount, liveBirthsComplete } = reproduction;
   const purchaseEntryCount = commercialEvents
     .filter(({ detalhe }) => detalhe.operation_type === "compra")
     .reduce((total, { detalhe }) => total + detalhe.quantidade_animais, 0);
@@ -73,10 +73,10 @@ function prepareHerdEvidence(
     (event) => event.animal_id !== null,
   ).length;
   const deathEventsWithoutAnimal = deathEvents.length - deathExitCount;
-  const herdEntryCount = purchaseEntryCount + knownBirthCount;
+  const herdEntryCount = purchaseEntryCount + knownLiveBirthCount;
   const herdExitCount = saleExitCount + deathExitCount;
   const herdEntryStatus: MetricStatus =
-    commercialDetailsComplete && birthsComplete ? "complete" : "partial";
+    commercialDetailsComplete && liveBirthsComplete ? "complete" : "partial";
   const herdExitStatus: MetricStatus =
     commercialDetailsComplete && deathEventsWithoutAnimal === 0
       ? "complete"
@@ -362,7 +362,7 @@ function buildHerdMetrics(
         { name: "event_eventos_reproducao", role: "auxiliary" },
       ],
       limitations: [
-        "Entradas incluem compras factuais e numero_crias factual de partos; transferencias externas nao sao inferidas de estado atual.",
+        "Entradas incluem compras factuais e nascimentos vivos informados; transferencias externas nao sao inferidas de estado atual.",
         ...(herdEntryStatus === "partial"
           ? [
               "Ha entrada factual sem detalhe suficiente para fechar o total do periodo.",

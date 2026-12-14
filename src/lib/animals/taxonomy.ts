@@ -537,6 +537,7 @@ export function deriveAnimalTaxonomy(
     animal.sexo === "F"
       ? resolveFemaleState(facts, now)
       : resolveMaleState(facts, categoria);
+  const lactacaoEstimada = estado === "lactacao" && storedFacts.em_lactacao === null;
 
   return {
     categoria_zootecnica: categoria,
@@ -545,8 +546,8 @@ export function deriveAnimalTaxonomy(
     display: {
       categoria: getCategoriaZootecnicaLabel(categoria),
       fase_veterinaria: getFaseVeterinariaLabel(fase),
-      estado_canonico: getEstadoProdutivoReprodutivoLabel(estado),
-      estado_alias: getEstadoProdutivoReprodutivoAlias(estado),
+      estado_canonico: lactacaoEstimada ? "Lactação estimada" : getEstadoProdutivoReprodutivoLabel(estado),
+      estado_alias: lactacaoEstimada ? "Lactação estimada" : getEstadoProdutivoReprodutivoAlias(estado),
     },
     facts,
   };

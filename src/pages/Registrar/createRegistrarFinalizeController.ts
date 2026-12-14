@@ -179,6 +179,7 @@ type RegistrarFinalizeTrackDeps = {
           calfIds: string[];
         } | null;
         ops: OperationInput[];
+        sanitarioAgendaV2?: import("@/lib/offline/types").SanitarioAgendaCreateDraftV2[];
       }
   >;
 };
@@ -192,6 +193,7 @@ type RegistrarFinalizeCommitDeps = {
   runFinalizeGesture: (input: {
     fazendaId: string;
     ops: OperationInput[];
+    sanitarioAgendaV2?: import("@/lib/offline/types").SanitarioAgendaCreateDraftV2[];
   }) => Promise<string>;
 };
 
@@ -430,6 +432,7 @@ export function createRegistrarFinalizeController(
         eventId: string;
         calfIds: string[];
       } | null = null;
+      const sanitarioAgendaV2: import("@/lib/offline/types").SanitarioAgendaCreateDraftV2[] = [];
 
       const commercialTargetIds =
         context.tipoManejo === "comercial" &&
@@ -532,6 +535,7 @@ export function createRegistrarFinalizeController(
         }
         postPartoRedirect = nonFinancialPlan.postPartoRedirect;
         ops.push(...nonFinancialPlan.ops);
+        if ("sanitarioAgendaV2" in nonFinancialPlan) sanitarioAgendaV2.push(...(nonFinancialPlan.sanitarioAgendaV2 ?? []));
       }
 
       if (
@@ -563,6 +567,7 @@ export function createRegistrarFinalizeController(
           ? await deps.commit.runFinalizeGesture({
               fazendaId,
               ops,
+              sanitarioAgendaV2,
             })
           : "local-society-only";
       deps.feedback.showSuccess(

@@ -173,10 +173,12 @@ export async function resolveRegistrarNonFinancialFinalizePlan(input: {
       linkedEventId: string | null;
       postPartoRedirect: RegistrarPostPartoRedirect | null;
       ops: OperationInput[];
+      sanitarioAgendaV2?: import("@/lib/offline/types").SanitarioAgendaCreateDraftV2[];
     }
 > {
   const buildGesture = input.buildGesture ?? buildEventGesture;
   const ops: OperationInput[] = [];
+  const sanitarioAgendaV2: import("@/lib/offline/types").SanitarioAgendaCreateDraftV2[] = [];
   let linkedEventId: string | null = null;
   let postPartoRedirect: RegistrarPostPartoRedirect | null = null;
   const clinicalProtocolPayload = buildClinicalProtocolEventPayload(
@@ -471,6 +473,7 @@ export async function resolveRegistrarNonFinancialFinalizePlan(input: {
         postPartoRedirect = reproPlan.postPartoRedirect;
       }
       ops.push(...reproPlan.ops);
+      if ("sanitarioAgendaV2" in reproPlan) sanitarioAgendaV2.push(...(reproPlan.sanitarioAgendaV2 ?? []));
       continue;
     } else if (input.tipoManejo === "reproducao") {
       const reproducaoIssue = resolveRegistrarReproducaoValidationIssue(
@@ -559,6 +562,7 @@ export async function resolveRegistrarNonFinancialFinalizePlan(input: {
     linkedEventId,
     postPartoRedirect,
     ops,
+    sanitarioAgendaV2,
   };
 }
 

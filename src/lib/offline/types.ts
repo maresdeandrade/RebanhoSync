@@ -658,9 +658,11 @@ export interface Operation {
   command_digest?: string;
   movement_result?: SyncOperationResult;
   reproduction_result?: SyncOperationResult;
+  reproduction_projection_event_id?: string;
   reproduction_predecessors?: { client_tx_id: string; client_op_id: string; event_id: string }[];
   reproduction_legacy?: boolean;
   reproduction_local_agendas?: { agenda: SanitarioAgendaLocalV2; animal: SanitarioAgendaAnimalLocalV2; queueOp: Omit<Operation, "reproduction_local_agendas"> | null }[];
+  reproduction_local_calves?: { table: string; action: OpAction; client_op_id: string; client_tx_id: string; record: Record<string, unknown>; created_at: string }[];
   movement_effective_result?: string;
   movement_effective_decision?: Record<string, unknown>;
   /** Canonical sanitario_v2 identity returned by sync-batch. */

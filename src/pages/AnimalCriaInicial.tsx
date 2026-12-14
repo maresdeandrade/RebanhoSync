@@ -95,6 +95,8 @@ const KEEP_CURRENT_LOTE = "__manter_lote__";
 
 function formatDate(value: string | null | undefined) {
   if (!value) return "Sem data";
+  const civilDate = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (civilDate) return `${civilDate[3]}/${civilDate[2]}/${civilDate[1]}`;
   return new Date(value).toLocaleDateString("pt-BR");
 }
 
@@ -308,7 +310,7 @@ export default function AnimalCriaInicial() {
   }, [calf?.id, calf?.payload, mother?.identificacao]);
 
   const fallbackLoteId =
-    calf?.lote_id ?? mother?.lote_id ?? lotes?.[0]?.id ?? null;
+    calf?.lote_id ?? mother?.lote_id ?? null;
   const pastoById = useMemo(
     () => new Map((pastos ?? []).map((pasto) => [pasto.id, pasto])),
     [pastos],
@@ -405,7 +407,7 @@ export default function AnimalCriaInicial() {
           existingAgendaItems: journeyAgendaItems ?? [],
         }, () => context.current);
       showSuccess(
-        `Execução registrada com sucesso. ${
+        `Ficha inicial salva. ${
           weighedCount > 0 ? `${weighedCount} pesagem inicial registrada. ` : ""
         }${
           umbigoCount > 0 ? `${umbigoCount} cura de umbigo registrada. ` : ""

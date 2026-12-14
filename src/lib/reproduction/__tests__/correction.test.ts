@@ -246,6 +246,27 @@ describe("append-only reproductive corrections", () => {
     });
   });
 
+  it("preserves the factual stillborn detail when correcting a birth observation", async () => {
+    await seedAnimal("cow-stillborn");
+    await registerReproductionGesture({ fazendaId: "farm-1", animalId: "cow-stillborn", eventId: "birth-stillborn",
+      data: { tipo: "parto", dataParto: "2026-04-10", numeroCrias: 1, crias: [{ localId: "stillborn", identificacao: "", sexo: "M", resultado: "natimorto" }] } });
+    await registerReproductionGesture({ fazendaId: "farm-1", animalId: "cow-stillborn", eventId: "birth-stillborn-correction",
+      corrigeEventoId: "birth-stillborn", data: { tipo: "parto", observacoes: "Observação corrigida" } });
+    expect((await db.event_eventos_reproducao.get("birth-stillborn-correction"))?.payload.detalhes_natimortos).toEqual([{ ordem: 1, sexo: "M" }]);
+    expect(await db.state_animais.get("stillborn")).toBeUndefined();
+    await registerReproductionGesture({ fazendaId: "farm-1", animalId: "cow-stillborn", eventId: "birth-stillborn-correction-2",
+      corrigeEventoId: "birth-stillborn-correction", data: { tipo: "parto", observacoes: "Segunda observação corrigida" } });
+    expect((await db.event_eventos_reproducao.get("birth-stillborn-correction-2"))?.payload.detalhes_natimortos).toEqual([{ ordem: 1, sexo: "M" }]);
+    const unrelated = (await db.event_eventos.get("birth-stillborn"))!;
+    await db.event_eventos.put({ ...unrelated, id: "unrelated-same-day", corrige_evento_id: null, client_op_id: "other-op", client_tx_id: "other-tx" });
+    const detail = (await db.event_eventos_reproducao.get("birth-stillborn"))!;
+    await db.event_eventos_reproducao.put({ ...detail, evento_id: "unrelated-same-day", tipo: "IA", client_op_id: "other-detail-op", client_tx_id: "other-tx" });
+    await expect(registerReproductionGesture({ fazendaId: "farm-1", animalId: "cow-stillborn", eventId: "birth-stillborn-correction-3",
+      corrigeEventoId: "birth-stillborn-correction-2", data: { tipo: "parto", observacoes: "Outra correção" } })).rejects.toMatchObject({
+      issues: [expect.objectContaining({ code: "REPRO_EVENT_ORDER_AMBIGUOUS" })],
+    });
+  });
+
   it("corrects only the observation of a birth and preserves calf identities", async () => {
     await seedAnimal("cow-birth");
     const birth = await registerReproductionGesture({
@@ -253,7 +274,10 @@ describe("append-only reproductive corrections", () => {
       animalId: "cow-birth",
       eventId: "birth-original",
       occurredAt: "2026-04-10T10:00:00.000Z",
-      data: { tipo: "parto", dataParto: "2026-04-10", numeroCrias: 2 },
+      data: { tipo: "parto", dataParto: "2026-04-10", numeroCrias: 2, crias: [
+        { localId: "calf-1", identificacao: "", sexo: "F", resultado: "vivo" },
+        { localId: "calf-2", identificacao: "", sexo: "M", resultado: "vivo" },
+      ] },
     });
     const agendaCount = await db.state_agenda_itens.count();
 

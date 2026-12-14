@@ -1339,6 +1339,53 @@ describe("buildOperationalSummaryCsv", () => {
 describe("Fase 15 incremental metrics", () => {
   const range = resolveReportRange("30d", new Date("2026-03-29T12:00:00.000Z"));
 
+  it("não conta natimorto como entrada do rebanho nem presume resultado antigo", () => {
+    const event = { ...baseEvento, id: "birth-mixed", dominio: "reproducao", occurred_at: "2026-03-20T12:00:00Z", animal_id: "mother" } as Evento;
+    const detail = { evento_id: event.id, fazenda_id: "farm-1", tipo: "parto", macho_id: null, payload: {
+      schema_version: 1, numero_crias: 2, resultados_crias: ["vivo", "natimorto"],
+    }, client_id: "client", client_op_id: "detail-op", client_tx_id: null,
+      client_recorded_at: event.occurred_at, server_received_at: event.occurred_at, created_at: event.occurred_at, updated_at: event.occurred_at, deleted_at: null } as EventoReproducao;
+    const input = { fazendaId: "farm-1", animals: [], lotes: [], pastos: [], agenda: [], eventos: [event], eventosReproducao: [detail],
+      eventosPesagem: [], eventosFinanceiro: [], gestures: [], rejections: [] };
+    const mixed = buildOperationalSummary(input, range);
+    expect(mixed.metrics.rebanho_entradas.value).toBe(1);
+    expect(mixed.metrics.repro_nascimentos.value).toBe(2);
+    const correction = { ...event, id: "birth-correction", corrige_evento_id: event.id,
+      payload: { reproduction_correction: { nature: "correction", corrected_event_id: event.id } } } as Evento;
+    const corrected = buildOperationalSummary({ ...input, eventos: [event, correction], eventosReproducao: [detail, { ...detail, evento_id: correction.id }] }, range);
+    expect(corrected.metrics.rebanho_entradas.value).toBe(1);
+    expect(corrected.metrics.repro_nascimentos.value).toBe(2);
+    const missingCorrectionDetail = buildOperationalSummary({ ...input, historicalCoverage: { rebanho_entradas: { state: "verified", evidence: ["fixture completa"] } },
+      eventos: [event, correction], eventosReproducao: [detail] }, range);
+    expect(missingCorrectionDetail.metrics.rebanho_entradas).toMatchObject({ value: 0, status: "partial" });
+    const branch = { ...correction, id: "birth-correction-branch" } as Evento;
+    const ambiguous = buildOperationalSummary({ ...input, historicalCoverage: { rebanho_entradas: { state: "verified", evidence: ["fixture completa"] } },
+      eventos: [event, correction, branch], eventosReproducao: [detail, { ...detail, evento_id: correction.id }, { ...detail, evento_id: branch.id }] }, range);
+    expect(ambiguous.metrics.rebanho_entradas).toMatchObject({ value: 0, status: "partial" });
+    expect(ambiguous.metrics.repro_nascimentos).toMatchObject({ value: null, status: "unavailable" });
+    const diagnosis = { ...event, id: "diagnosis-unrelated", occurred_at: "2026-03-10T12:00:00Z" } as Evento;
+    const diagnosisA = { ...diagnosis, id: "diagnosis-correction-a", corrige_evento_id: diagnosis.id,
+      payload: { reproduction_correction: { nature: "correction", corrected_event_id: diagnosis.id } } } as Evento;
+    const diagnosisB = { ...diagnosisA, id: "diagnosis-correction-b" } as Evento;
+    const diagnosisDetail = { ...detail, tipo: "diagnostico", payload: { schema_version: 1, resultado: "negativo" } } as EventoReproducao;
+    const separate = buildOperationalSummary({ ...input, historicalCoverage: { rebanho_entradas: { state: "verified", evidence: ["fixture completa"] } },
+      eventos: [event, diagnosis, diagnosisA, diagnosisB], eventosReproducao: [detail,
+        { ...diagnosisDetail, evento_id: diagnosis.id }, { ...diagnosisDetail, evento_id: diagnosisA.id }, { ...diagnosisDetail, evento_id: diagnosisB.id }] }, range);
+    expect(separate.metrics.rebanho_entradas).toMatchObject({ value: 1, status: "partial" });
+    const stillborn = buildOperationalSummary({ ...input, historicalCoverage: { rebanho_entradas: { state: "verified", evidence: ["fixture completa"] } }, eventosReproducao: [{ ...detail, payload: {
+      schema_version: 1, numero_crias: 2, resultados_crias: ["natimorto", "natimorto"],
+    } }] }, range);
+    expect(stillborn.metrics.rebanho_entradas).toMatchObject({ value: 0, status: "complete" });
+    const legacy = buildOperationalSummary({ ...input, eventosReproducao: [{ ...detail, payload: { schema_version: 1, numero_crias: 2 } }] }, range);
+    expect(legacy.metrics.rebanho_entradas).toMatchObject({ value: null, status: "unavailable" });
+    const coveredLegacy = buildOperationalSummary({ ...input, historicalCoverage: { rebanho_entradas: { state: "verified", evidence: ["fixture completa"] } },
+      eventosReproducao: [{ ...detail, payload: { schema_version: 1, numero_crias: 2 } }] }, range);
+    expect(coveredLegacy.metrics.rebanho_entradas).toMatchObject({ value: 0, status: "partial" });
+    const removedDetail = buildOperationalSummary({ ...input, historicalCoverage: { rebanho_entradas: { state: "verified", evidence: ["fixture completa"] } },
+      eventosReproducao: [{ ...detail, deleted_at: "2026-03-21T12:00:00Z" }] }, range);
+    expect(removedDetail.metrics.rebanho_entradas).toMatchObject({ value: 0, status: "partial" });
+  });
+
   it("filters every farm-scoped source before calculating metrics", () => {
     const report = buildOperationalSummary(
       {

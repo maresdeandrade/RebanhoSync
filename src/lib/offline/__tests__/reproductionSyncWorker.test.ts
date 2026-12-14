@@ -101,6 +101,7 @@ describe("reproduction diagnosis sync worker", () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.stubEnv("VITE_SUPABASE_URL", "http://localhost:54321");
     vi.stubGlobal("localStorage", {
       getItem: () => null,
       setItem: () => undefined,
@@ -119,6 +120,7 @@ describe("reproduction diagnosis sync worker", () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     await db.queue_ops.clear();
     await db.queue_gestures.clear();
@@ -145,6 +147,34 @@ describe("reproduction diagnosis sync worker", () => {
     expect(await db.queue_ops.where("client_tx_id").equals(txId).count()).toBe(0);
   });
 
+  it("não envia atualização da cria enquanto o parto anterior está pendente", async () => {
+    const now = new Date().toISOString();
+    await db.queue_gestures.bulkPut([
+      { client_tx_id: "birth-tx", fazenda_id: "farm-1", client_id: "client", status: "PENDING", created_at: now },
+      { client_tx_id: "post-tx", fazenda_id: "farm-1", client_id: "client", status: "PENDING", created_at: now },
+    ]);
+    await db.queue_ops.bulkPut([
+      { client_op_id: "birth-op", client_tx_id: "birth-tx", op_order: 0, table: "reproduction_v1", action: "INSERT", created_at: now,
+        record: { fazenda_id: "farm-1", calves: [{ id: "calf-pending" }] } },
+      { client_op_id: "post-op", client_tx_id: "post-tx", op_order: 0, table: "animais", action: "UPDATE", created_at: now,
+        record: { id: "calf-pending", fazenda_id: "farm-1" } },
+    ]);
+    await processGesture((await db.queue_gestures.get("post-tx"))!);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await db.queue_gestures.get("post-tx")).toMatchObject({ status: "PENDING", last_error: "REPRODUCTION_BIRTH_PREDECESSOR_PENDING" });
+    expect(await db.queue_ops.get("post-op")).toBeDefined();
+    for (const [table, record] of [
+      ["sanitario_v2", { fazenda_id: "farm-1", domain: "sanitario_v2", command: "apply_factual_core", payload: { event: { animal_id: "calf-pending" } } }],
+      ["reproduction_v1", { fazenda_id: "farm-1", event: { animal_id: "calf-pending" } }],
+      ["movement_v1", { fazenda_id: "farm-1", subject_type: "animal", subject_id: "calf-pending" }],
+    ] as const) {
+      await db.queue_ops.update("post-op", { table, record });
+      await processGesture((await db.queue_gestures.get("post-tx"))!);
+      expect(fetch).not.toHaveBeenCalled();
+      expect(await db.queue_gestures.get("post-tx")).toMatchObject({ status: "PENDING", last_error: "REPRODUCTION_BIRTH_PREDECESSOR_PENDING" });
+    }
+  });
+
   it("reconciles a birth from an authenticated atomic snapshot", async () => {
     const txId = await createReproductionGesture("parto");
     const { result } = await appliedCommand(txId);
@@ -160,7 +190,30 @@ describe("reproduction diagnosis sync worker", () => {
     expect(await db.queue_gestures.get(txId)).toMatchObject({ status: "DONE" });
   });
 
+  it("não desfaz parto confirmado nem edição posterior se a projeção da matriz for rejeitada", async () => {
+    await db.state_animais.put({ id: "cow-1", fazenda_id: "farm-1", status: "ativo", revision: 1, payload: {} } as never);
+    const txId = await createGesture("farm-1", [
+      { table: "eventos", action: "INSERT", record: { id: "birth-projection", dominio: "reproducao", animal_id: "cow-1", occurred_at: "2026-03-01T10:00:00Z", payload: {} } },
+      { table: "eventos_reproducao", action: "INSERT", record: { evento_id: "birth-projection", tipo: "parto", payload: { numero_crias: 1, resultados_crias: ["natimorto"] } } },
+      { table: "animais", action: "UPDATE", record: { id: "cow-1", payload: { projection: "parida" } } },
+    ]);
+    const { result } = await appliedCommand(txId);
+    vi.mocked(fetch).mockImplementation(async (_input, init) => {
+      const sent = JSON.parse(String(init?.body)).ops;
+      return new Response(JSON.stringify({ results: sent.map((item: { domain?: string; client_op_id: string }) => item.domain === "reproduction_v1" ? result : { op_id: item.client_op_id, status: "REJECTED", reason_code: "STATE_REVISION_CONFLICT" }) }), { status: 200 });
+    });
+    await processGesture((await db.queue_gestures.get(txId))!);
+    await db.state_animais.update("cow-1", { payload: { projection: "parida", nota: "posterior" } });
+    await processGesture((await db.queue_gestures.get(txId))!);
+    expect(await db.event_eventos.get("birth-projection")).toBeDefined();
+    expect((await db.state_animais.get("cow-1"))?.payload).toMatchObject({ nota: "posterior" });
+    expect((await db.queue_ops.where("client_tx_id").equals(txId).toArray()).find(item => item.table === "animais")?.sync_state).toBe("REJECTED");
+  });
+
   it("consumes applied birth ops together with a canonical neonatal agenda command", async () => {
+    vi.stubGlobal("localStorage", { getItem: (key: string) => key === "rebanhosync:sanitario-v2-push" ? "local" : null, setItem: () => undefined });
+    await db.local_ownership.update("local-session", { verified_farms: { "farm-1": { role: "owner", verified_at: new Date().toISOString() } } });
+    await db.sync_sanitario_v2_cutovers.put({ key: "farm-1:3", fazenda_id: "farm-1", contract_version: 3, status: "APPLIED", prepared_at: new Date().toISOString(), applying_at: null, applied_at: null, failed_at: null, last_error: null, updated_at: new Date().toISOString() });
     const agendaId = "10000000-0000-5000-8000-000000000001";
     const calfId = "20000000-0000-5000-8000-000000000001";
     const txId = await createGesture(

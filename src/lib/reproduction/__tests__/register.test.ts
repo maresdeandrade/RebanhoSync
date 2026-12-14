@@ -101,6 +101,7 @@ async function seedService({
 
 describe("buildReproductionGesture", () => {
   beforeEach(async () => {
+    vi.stubEnv("VITE_SUPABASE_URL", "http://localhost:54321");
     vi.spyOn(supabase.auth, "getSession").mockResolvedValue({
       data: { session: { user: { id: "user-a" } } } as never,
       error: null,
@@ -119,6 +120,7 @@ describe("buildReproductionGesture", () => {
     await db.event_eventos_reproducao.clear();
     await db.queue_ops.clear();
     await db.queue_gestures.clear();
+    await db.sync_sanitario_v2_cutovers.clear();
     await db.state_agenda_itens.clear();
     await db.ops_sanitario_agenda_animais_v2.clear();
     await db.ops_sanitario_agenda_v2.clear();
@@ -126,6 +128,7 @@ describe("buildReproductionGesture", () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await db.local_ownership.clear();
     vi.unstubAllGlobals();
     await db.state_animais.clear();
@@ -133,6 +136,7 @@ describe("buildReproductionGesture", () => {
     await db.event_eventos_reproducao.clear();
     await db.queue_ops.clear();
     await db.queue_gestures.clear();
+    await db.sync_sanitario_v2_cutovers.clear();
     await db.state_agenda_itens.clear();
     await db.ops_sanitario_agenda_animais_v2.clear();
     await db.ops_sanitario_agenda_v2.clear();
@@ -149,6 +153,108 @@ describe("buildReproductionGesture", () => {
         },
       }),
     ).toThrowError(EventValidationError);
+  });
+
+  it("não cria animal nem agenda para natimorto em parto misto", () => {
+    const result = buildReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "birth",
+      occurredAt: "2026-05-01T15:00:00Z", data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 2,
+        crias: [{ localId: "live", identificacao: "", sexo: "F", resultado: "vivo" },
+          { localId: "stillborn", identificacao: "", resultado: "natimorto" }] } });
+    expect(result.calfIds).toEqual(["live"]);
+    expect(result.ops.filter(op => op.table === "animais" && op.action === "INSERT")).toHaveLength(1);
+    expect(result.sanitarioAgendaV2.every(item => item.animal_id === "live")).toBe(true);
+    expect(result.ops.find(op => op.table === "eventos_reproducao")?.record.payload.resultados_crias).toEqual(["vivo", "natimorto"]);
+  });
+
+  it("não presume o sexo de uma cria viva", () => {
+    expect(() => buildReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "birth",
+      data: { tipo: "parto", numeroCrias: 1, crias: [{ localId: "live", identificacao: "", resultado: "vivo" }] } }))
+      .toThrowError(EventValidationError);
+  });
+
+  it("não enfileira agenda neonatal quando falta cutover sanitário aplicado", async () => {
+    await seedAnimal("mother-no-cutover");
+    vi.stubGlobal("localStorage", { getItem: (key: string) => key === "rebanhosync:sanitario-v2-push" ? "local" : null, setItem: () => undefined });
+    const result = await registerReproductionGesture({ fazendaId: "farm-1", animalId: "mother-no-cutover", eventId: "birth-no-cutover",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1, crias: [{ localId: "a1111111-1111-4111-8111-111111111111", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect(await db.state_animais.get("a1111111-1111-4111-8111-111111111111")).toBeDefined();
+    expect((await db.queue_ops.where("client_tx_id").equals(result.txId).toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(0);
+  });
+
+  it.each([
+    ["owner", "APPLIED", 3],
+    ["manager", "APPLIED", 3],
+    ["cowboy", "APPLIED", 0],
+    ["owner", "PREPARED", 0],
+  ] as const)("admite agenda neonatal somente com papel %s e cutover %s", async (role, status, count) => {
+    await seedAnimal("mother-sanitary-admission");
+    vi.stubGlobal("localStorage", { getItem: (key: string) => key === "rebanhosync:sanitario-v2-push" ? "local" : null, setItem: () => undefined });
+    await db.local_ownership.update("local-session", { verified_farms: { "farm-1": { role, verified_at: new Date().toISOString() } } });
+    await db.sync_sanitario_v2_cutovers.put({ key: "farm-1:3", fazenda_id: "farm-1", contract_version: 3, status,
+      prepared_at: new Date().toISOString(), applying_at: null, applied_at: null, failed_at: null, last_error: null, updated_at: new Date().toISOString() });
+    const result = await registerReproductionGesture({ fazendaId: "farm-1", animalId: "mother-sanitary-admission", eventId: "birth-sanitary-admission",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1, crias: [{ localId: "a1111111-1111-4111-8111-111111111112", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect((await db.queue_ops.where("client_tx_id").equals(result.txId).toArray()).filter(op => op.table === "sanitario_v2")).toHaveLength(count);
+    expect(await db.state_animais.get("a1111111-1111-4111-8111-111111111112")).toBeDefined();
+  });
+
+  it("aborta o gesto se o cutover mudar entre a conferência e a transação", async () => {
+    await seedAnimal("mother-cutover-race");
+    vi.stubGlobal("localStorage", { getItem: (key: string) => key === "rebanhosync:sanitario-v2-push" ? "local" : null, setItem: () => undefined });
+    await db.local_ownership.update("local-session", { verified_farms: { "farm-1": { role: "owner", verified_at: new Date().toISOString() } } });
+    const manifest = { key: "farm-1:3", fazenda_id: "farm-1", contract_version: 3, status: "APPLIED" as const,
+      prepared_at: new Date().toISOString(), applying_at: null, applied_at: null, failed_at: null, last_error: null, updated_at: new Date().toISOString() };
+    await db.sync_sanitario_v2_cutovers.put(manifest);
+    const get = vi.spyOn(db.sync_sanitario_v2_cutovers, "get").mockResolvedValueOnce(manifest).mockResolvedValueOnce(undefined);
+    const input = { fazendaId: "farm-1", animalId: "mother-cutover-race", eventId: "birth-cutover-race",
+      data: { tipo: "parto" as const, dataParto: "2026-05-01", numeroCrias: 1, crias: [{ localId: "a1111111-1111-4111-8111-111111111113", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] } };
+    await expect(registerReproductionGesture(input)).rejects.toThrow("REPRODUCTION_SANITARY_CONTEXT_CHANGED");
+    expect(await db.event_eventos.get(input.eventId)).toBeUndefined();
+    expect(await db.state_animais.get(input.data.crias[0].localId)).toBeUndefined();
+    get.mockRestore();
+    await expect(registerReproductionGesture(input)).resolves.toMatchObject({ eventId: input.eventId });
+  });
+
+  it("preserva no parto o sexo informado para natimorto, sem gerar identidade", () => {
+    const result = buildReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "birth-factual",
+      occurredAt: "2026-05-01T15:00:00Z", data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 2,
+        crias: [{ localId: "dead-known", identificacao: "", sexo: "M", resultado: "natimorto" },
+          { localId: "dead-unknown", identificacao: "", resultado: "natimorto" }] } });
+    expect(result.calfIds).toEqual([]);
+    expect(result.sanitarioAgendaV2).toHaveLength(0);
+    expect(result.ops.find(op => op.table === "eventos_reproducao")?.record.payload.detalhes_natimortos).toEqual([{ ordem: 1, sexo: "M" }]);
+  });
+
+  it("recusa detalhe de natimorto atribuído a nascimento vivo", () => {
+    expect(() => buildReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "birth-invalid-stillborn",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1, detalhesNatimortos: [{ ordem: 1, sexo: "M" }],
+        crias: [{ localId: "live", identificacao: "", sexo: "F", resultado: "vivo" }] } })).toThrowError(EventValidationError);
+  });
+
+  it("recusa sexos conflitantes para o mesmo natimorto", () => {
+    expect(() => buildReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "birth-conflicting-stillborn",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1, detalhesNatimortos: [{ ordem: 1, sexo: "M" }],
+        crias: [{ localId: "stillborn", identificacao: "", sexo: "F", resultado: "natimorto" }] } })).toThrowError(EventValidationError);
+  });
+
+  it("não descarta sexo informado quando a lista de detalhes é incompleta", () => {
+    expect(() => buildReproductionGesture({ fazendaId: "farm-1", animalId: "matrix", eventId: "birth-incomplete-stillborn",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1, detalhesNatimortos: [],
+        crias: [{ localId: "stillborn", identificacao: "", sexo: "F", resultado: "natimorto" }] } })).toThrowError(EventValidationError);
+  });
+
+  it("repete parto misto sem criar animal ou agenda para natimorto", async () => {
+    await seedAnimal("mixed-mother");
+    const input = { fazendaId: "farm-1", animalId: "mixed-mother", eventId: "mixed-birth",
+      data: { tipo: "parto" as const, dataParto: "2026-05-01", dataOcorrencia: "2026-05-01", numeroCrias: 2,
+        crias: [{ localId: "dead", identificacao: "", resultado: "natimorto" as const },
+          { localId: "alive", identificacao: "", sexo: "M" as const, resultado: "vivo" as const }] } };
+    const first = await registerReproductionGesture(input);
+    const again = await registerReproductionGesture(input);
+    expect(again.txId).toBe(first.txId);
+    expect(first.calfIds).toEqual(["alive"]);
+    expect(await db.state_animais.get("dead")).toBeUndefined();
+    expect(await db.ops_sanitario_agenda_animais_v2.count()).toBe(3);
   });
 
   it("persiste a data efetiva informada e calcula a previsão pelo serviço", async () => {
@@ -176,6 +282,38 @@ describe("buildReproductionGesture", () => {
     const event = result.ops.find(op => op.table === "eventos");
     expect(event?.record.payload.occurrence_precision).toBe("day");
     expect(event?.record.payload.occurrence_date).toBe("2025-01-01");
+  });
+
+  it("rejeita datas divergentes de ocorrência e parto", async () => {
+    await seedAnimal("matrix");
+    await expect(prepareReproductionGesture({
+      fazendaId: "farm-1", animalId: "matrix",
+      data: { tipo: "parto", dataOcorrencia: "2026-05-01", dataParto: "2026-05-02", numeroCrias: 1 },
+    })).rejects.toMatchObject({ issues: expect.arrayContaining([expect.objectContaining({ code: "REPRO_BIRTH_DATE_MISMATCH" })]) });
+  });
+
+  it("usa a data retrospectiva do parto como ocorrência de precisão diária", async () => {
+    await seedAnimal("matrix");
+    const result = await prepareReproductionGesture({
+      fazendaId: "farm-1", animalId: "matrix", occurredAt: "2026-12-03T12:00:00.000Z",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1,
+        crias: [{ localId: "temporal-calf", identificacao: "", sexo: "F", resultado: "vivo" }] },
+    });
+    const event = result.ops.find(op => op.table === "eventos")!;
+    const calf = result.ops.find(op => op.table === "animais" && op.action === "INSERT")!;
+    expect(event.record.payload).toMatchObject({ occurrence_precision: "day", occurrence_date: "2026-05-01" });
+    expect(calf.record.data_nascimento).toBe("2026-05-01");
+  });
+
+  it("não transforma a hora do registro em horário factual quando a data do parto coincide", async () => {
+    await seedAnimal("matrix-daily-birth");
+    const result = await prepareReproductionGesture({
+      fazendaId: "farm-1", animalId: "matrix-daily-birth", occurredAt: "2026-05-01T17:42:00.000Z",
+      data: { tipo: "parto", dataParto: "2026-05-01", numeroCrias: 1,
+        crias: [{ localId: "daily-calf", identificacao: "", sexo: "F", resultado: "vivo" }] },
+    });
+    const event = result.ops.find(op => op.table === "eventos")!;
+    expect(event.record.payload).toMatchObject({ occurrence_precision: "day", occurrence_date: "2026-05-01" });
   });
 
   it("vincula diagnóstico automático ao serviço aberto na data do manejo", async () => {
@@ -252,7 +390,7 @@ describe("buildReproductionGesture", () => {
       eventId: "birth-unlinked",
       data: {
         tipo: "parto",
-        episodeLinkMethod: "unlinked",
+        episodeLinkMethod: "unlinked", crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }],
       },
     });
 
@@ -573,7 +711,7 @@ describe("buildReproductionGesture", () => {
       data: {
         tipo: "parto",
         dataParto: "2026-03-30",
-        numeroCrias: 1,
+        numeroCrias: 1, crias: [{ localId: "00000000-0000-4000-8000-000000000001", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }],
       },
     });
 
@@ -585,10 +723,9 @@ describe("buildReproductionGesture", () => {
     expect(updateOp?.record.payload.taxonomy_facts).toMatchObject({
       prenhez_confirmada: false,
       data_ultimo_parto: "2026-03-30",
-      em_lactacao: true,
-      secagem_realizada: false,
-      puberdade_confirmada: true,
     });
+    expect(updateOp?.record.payload.taxonomy_facts).not.toHaveProperty("em_lactacao");
+    expect(updateOp?.record.payload.taxonomy_facts).not.toHaveProperty("secagem_realizada");
     expect(result.projection).toMatchObject({
       status: "PARIDA_PUERPERIO",
       currentEpisodeId: null,
@@ -596,6 +733,13 @@ describe("buildReproductionGesture", () => {
       lastBirthDate: "2026-03-30",
       inconsistency: "PARTO_WITHOUT_EPISODE",
     });
+  });
+
+  it("preserva situação de lactação já registrada ao lançar parto retrospectivo", async () => {
+    await seedAnimal("mother-lactation-fact");
+    await db.state_animais.update("mother-lactation-fact", { payload: { taxonomy_facts: { schema_version: 1, em_lactacao: false, secagem_realizada: true } } } as never);
+    const result = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "mother-lactation-fact", data: { tipo: "parto", dataParto: "2026-03-30", numeroCrias: 1, crias: [{ localId: "calf-lactation", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect(result.ops.find(op => op.table === "animais" && op.action === "UPDATE")?.record.payload.taxonomy_facts).toMatchObject({ em_lactacao: false, secagem_realizada: true });
   });
 
   it("creates calf insert ops on parto with maternal and paternal linkage", () => {
@@ -613,7 +757,7 @@ describe("buildReproductionGesture", () => {
         episodeEventoId: "servico-1",
         crias: [
           {
-            localId: "cria-1",
+            resultado: "vivo" as const, localId: "cria-1",
             identificacao: "BZ-001",
             sexo: "F",
             nome: "Aurora",
@@ -659,6 +803,9 @@ describe("buildReproductionGesture", () => {
   });
 
   it("queues the three daily neonatal intents with the canonical sanitario_v2 create_agenda command", async () => {
+    vi.stubGlobal("localStorage", { getItem: (key: string) => key === "rebanhosync:sanitario-v2-push" ? "local" : null, setItem: () => undefined });
+    await db.local_ownership.update("local-session", { verified_farms: { "farm-1": { role: "owner", verified_at: new Date().toISOString() } } });
+    await db.sync_sanitario_v2_cutovers.put({ key: "farm-1:3", fazenda_id: "farm-1", contract_version: 3, status: "APPLIED", prepared_at: new Date().toISOString(), applying_at: null, applied_at: null, failed_at: null, last_error: null, updated_at: new Date().toISOString() });
     const built = buildReproductionGesture({
       fazendaId: "farm-1",
       animalId: "matriz-command",
@@ -668,7 +815,7 @@ describe("buildReproductionGesture", () => {
       data: {
         tipo: "parto",
         dataParto: "2026-03-30",
-        numeroCrias: 1,
+        numeroCrias: 1, crias: [{ localId: "00000000-0000-4000-8000-000000000001", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }],
       },
     });
 
@@ -681,7 +828,7 @@ describe("buildReproductionGesture", () => {
       .equals(txId)
       .sortBy("op_order");
     const agendaCommands = queue.filter((op) => op.table === "sanitario_v2");
-    const calfOp = queue.find((op) => op.table === "animais");
+    const calfOp = queue.find((op) => op.table === "reproduction_v1");
 
     expect(agendaCommands).toHaveLength(3);
     expect(
@@ -699,7 +846,7 @@ describe("buildReproductionGesture", () => {
     ).toBe(true);
   });
 
-  it("resolves sire from linked service before generating calf ops", async () => {
+  it("preserves a linked service without assuming its sire is the father", async () => {
     const now = "2026-03-20T10:00:00.000Z";
     await seedAnimal("matriz-1");
 
@@ -754,7 +901,7 @@ describe("buildReproductionGesture", () => {
         dataParto: "2026-03-30",
         numeroCrias: 1,
         crias: [{
-          localId: "cria-unica",
+          resultado: "vivo" as const, localId: "cria-unica",
           identificacao: "BZ-105",
           sexo: "F",
           especie: "bovino",
@@ -766,10 +913,43 @@ describe("buildReproductionGesture", () => {
     });
 
     expect(result.ops[2]?.table).toBe("animais");
-    expect(result.ops[2]?.record.pai_id).toBe("touro-9");
+    expect(result.ops[2]?.record.pai_id).toBeNull();
     expect(result.ops[2]?.record.mae_id).toBe("matriz-1");
     expect(result.ops[2]?.record.especie).toBe("bovino");
     expect(result.ops[2]?.record.raca).toBe("nelore");
+  });
+
+  it("não transforma o reprodutor do serviço em paternidade confirmada", async () => {
+    await seedAnimal("mother-unknown-sire");
+    await seedService({ id: "service-unknown-sire", animalId: "mother-unknown-sire", occurredAt: "2025-07-22T15:00:00Z" });
+    const built = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "mother-unknown-sire",
+      data: { tipo: "parto", dataOcorrencia: "2026-05-01", dataParto: "2026-05-01", episodeEventoId: "service-unknown-sire",
+        numeroCrias: 1, crias: [{ localId: "calf-unknown-sire", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect(built.ops.find(op => op.table === "animais" && op.action === "INSERT")?.record.pai_id).toBeNull();
+  });
+
+  it("vincula à cria somente o pai explicitamente confirmado no parto", async () => {
+    await seedAnimal("mother-confirmed-sire");
+    await seedAnimal("confirmed-sire");
+    await db.state_animais.update("confirmed-sire", { sexo: "M", status: "vendido" });
+    await seedService({ id: "service-confirmed-sire", animalId: "mother-confirmed-sire", occurredAt: "2025-07-22T15:00:00Z" });
+    const built = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "mother-confirmed-sire",
+      data: { tipo: "parto", machoId: "confirmed-sire", dataOcorrencia: "2026-05-01", dataParto: "2026-05-01", episodeEventoId: "service-confirmed-sire",
+        numeroCrias: 1, crias: [{ localId: "calf-confirmed-sire", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect(built.ops.find(op => op.table === "animais" && op.action === "INSERT")?.record.pai_id).toBe("confirmed-sire");
+    expect(built.ops.find(op => op.table === "eventos_reproducao")?.record.macho_id).toBe("confirmed-sire");
+  });
+
+  it.each([
+    { sexo: "F" as const },
+    { sexo: "M" as const, fazenda_id: "other-farm" },
+    { sexo: "M" as const, data_nascimento: "2026-05-02" },
+  ])("rejeita pai confirmado incompatível antes de materializar o parto: %j", async (sire) => {
+    await seedAnimal("mother-invalid-sire");
+    await seedAnimal("invalid-sire");
+    await db.state_animais.update("invalid-sire", sire);
+    await seedService({ id: "service-invalid-sire", animalId: "mother-invalid-sire", occurredAt: "2025-07-22T15:00:00Z" });
+    await expect(prepareReproductionGesture({ fazendaId: "farm-1", animalId: "mother-invalid-sire", data: { tipo: "parto", machoId: "invalid-sire", dataOcorrencia: "2026-05-01", dataParto: "2026-05-01", episodeEventoId: "service-invalid-sire", numeroCrias: 1, crias: [{ localId: "calf-invalid-sire", identificacao: "", sexo: "F", resultado: "vivo" }] } })).rejects.toMatchObject({ issues: expect.arrayContaining([expect.objectContaining({ code: "REPRO_PARTO_SIRE_INVALID" })]) });
   });
 
   it.each([{ especie: "invalid" }, { raca: "invalid" }])("rejects unsupported calf taxonomy %j before writing", async (taxonomy) => {
@@ -778,7 +958,7 @@ describe("buildReproductionGesture", () => {
       fazendaId: "farm-1", animalId: "mother-taxonomy", eventId: "birth-taxonomy",
       occurredAt: "2026-03-30T12:00:00Z",
       data: { tipo: "parto", dataParto: "2026-03-30", numeroCrias: 1,
-        crias: [{ localId: "calf-taxonomy", identificacao: "C1", sexo: "F", ...taxonomy } as never] },
+        crias: [{ resultado: "vivo" as const, localId: "calf-taxonomy", identificacao: "C1", sexo: "F", ...taxonomy } as never] },
     })).rejects.toThrow();
     expect(await db.event_eventos.count()).toBe(0);
     expect(await db.queue_ops.count()).toBe(0);
@@ -790,7 +970,7 @@ describe("buildReproductionGesture", () => {
       fazendaId: "farm-1", animalId: "mother-species", eventId: "birth-species",
       occurredAt: "2026-03-30T12:00:00Z",
       data: { tipo: "parto" as const, dataParto: "2026-03-30", numeroCrias: 1,
-        crias: [{ localId: "calf-species", identificacao: "C1", sexo: "F" as const }] },
+        crias: [{ resultado: "vivo" as const, localId: "calf-species", identificacao: "C1", sexo: "F" as const }] },
     };
     const first = await registerReproductionGesture(input);
     expect((await db.state_animais.get("calf-species"))?.especie).toBe("bovino");
@@ -805,7 +985,7 @@ describe("buildReproductionGesture", () => {
     await seedAnimal("mother-context");
     let checks = 0;
     await expect(registerReproductionGesture({ fazendaId: "farm-1", animalId: "mother-context",
-      data: { tipo: "parto", dataParto: "2026-03-30", numeroCrias: 1 } },
+      data: { tipo: "parto", dataParto: "2026-03-30", numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] } },
       { validateContext: () => { if (++checks > 1) throw new Error("FARM_CHANGED"); } },
     )).rejects.toThrow("FARM_CHANGED");
     expect(await db.event_eventos.count()).toBe(0);
@@ -825,12 +1005,12 @@ describe("buildReproductionGesture", () => {
         numeroCrias: 2,
         crias: [
           {
-            localId: "cria-a",
+            resultado: "vivo" as const, localId: "cria-a",
             identificacao: "BZ-101",
             sexo: "F",
           },
           {
-            localId: "cria-b",
+            resultado: "vivo" as const, localId: "cria-b",
             identificacao: "BZ-102",
             sexo: "M",
           },
@@ -843,6 +1023,8 @@ describe("buildReproductionGesture", () => {
     expect(result.calfIds).toEqual(["cria-a", "cria-b"]);
 
     const calves = await db.state_animais.bulkGet(result.calfIds);
+    expect(calves[0]?.created_at).toBe(calves[0]?.client_recorded_at);
+    expect(calves[0]?.data_nascimento).toBe("2026-03-30");
     expect(calves[0]?.mae_id).toBe("matriz-1");
     expect(calves[1]?.identificacao).toBe("BZ-102");
     expect(calves[0]?.pai_id).toBeNull();
@@ -879,7 +1061,7 @@ describe("buildReproductionGesture", () => {
       animalId: "matriz-prenha",
       eventId: "birth-parto",
       occurredAt: "2026-07-20T10:00:00.000Z",
-      data: { tipo: "parto", dataParto: "2026-07-20", numeroCrias: 1 },
+      data: { tipo: "parto", dataParto: "2026-07-20", numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] },
     });
 
     expect(result.projection).toMatchObject({
@@ -896,6 +1078,8 @@ describe("buildReproductionGesture", () => {
     ).toMatchObject({ episode_evento_id: "service-parto" });
     const taxonomyFacts = (await db.state_animais.get("matriz-prenha"))?.payload
       .taxonomy_facts;
+    const projectionOp = (await db.queue_ops.where("client_tx_id").equals(result.txId).toArray()).find(op => op.table === "animais" && op.action === "UPDATE");
+    expect((await db.state_animais.get("matriz-prenha"))?.updated_at).toBe(projectionOp?.record.client_recorded_at);
     expect(taxonomyFacts).toMatchObject({
       prenhez_confirmada: false,
       data_ultimo_parto: "2026-07-20",
@@ -918,7 +1102,7 @@ describe("buildReproductionGesture", () => {
       data: {
         tipo: "parto" as const,
         dataParto: "2026-10-20",
-        numeroCrias: 1,
+        numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }],
         episodeEventoId: "service-historical-birth",
         episodeLinkMethod: "manual" as const,
       },
@@ -939,6 +1123,34 @@ describe("buildReproductionGesture", () => {
     expect(await db.state_animais.count()).toBe(2);
   });
 
+  it("vincula parto retrospectivo ao serviço vigente na data, não ao serviço posterior", async () => {
+    await seedAnimal("matrix-retrospective");
+    await seedService({ id: "service-before", animalId: "matrix-retrospective", occurredAt: "2025-07-22T15:00:00Z" });
+    await seedService({ id: "service-after", animalId: "matrix-retrospective", occurredAt: "2026-08-01T15:00:00Z" });
+    const built = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "matrix-retrospective",
+      data: { tipo: "parto", dataParto: "2026-05-01", dataOcorrencia: "2026-05-01", numeroCrias: 1,
+        episodeLinkMethod: "auto_last_open_service", crias: [{ localId: "calf-retrospective", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect(built.ops.find(op => op.table === "eventos_reproducao")?.record.payload.episode_evento_id).toBe("service-before");
+    expect(built.ops.find(op => op.table === "animais" && op.action === "UPDATE")?.record.payload.taxonomy_facts).toMatchObject({
+      data_ultimo_parto: "2026-05-01",
+    });
+  });
+
+  it("preserva prenhez posterior ao projetar parto retrospectivo", async () => {
+    await seedAnimal("matrix-later-pregnancy");
+    await seedService({ id: "service-older", animalId: "matrix-later-pregnancy", occurredAt: "2025-07-22T15:00:00Z" });
+    await seedService({ id: "service-later", animalId: "matrix-later-pregnancy", occurredAt: "2026-06-01T15:00:00Z" });
+    await registerReproductionGesture({ fazendaId: "farm-1", animalId: "matrix-later-pregnancy", eventId: "diagnosis-later",
+      occurredAt: "2026-07-20T15:00:00Z", data: { tipo: "diagnostico", resultadoDiagnostico: "positivo", episodeEventoId: "service-later", dataPrevistaParto: "2027-03-11" } });
+    const built = await prepareReproductionGesture({ fazendaId: "farm-1", animalId: "matrix-later-pregnancy",
+      data: { tipo: "parto", dataParto: "2026-05-01", dataOcorrencia: "2026-05-01", numeroCrias: 1,
+        episodeLinkMethod: "auto_last_open_service", crias: [{ localId: "calf-later-pregnancy", identificacao: "", sexo: "F", resultado: "vivo" }] } });
+    expect(built.projection).toMatchObject({ status: "PRENHA", currentEpisodeId: "service-later" });
+    expect(built.ops.find(op => op.table === "animais" && op.action === "UPDATE")?.record.payload.taxonomy_facts).toMatchObject({
+      data_ultimo_parto: "2026-05-01", prenhez_confirmada: true, data_prevista_parto: "2027-03-11",
+    });
+  });
+
   it("retries a twin birth without duplicating event, calves, agenda or queue", async () => {
     await seedAnimal("matriz-gemeos");
     const input = {
@@ -946,7 +1158,7 @@ describe("buildReproductionGesture", () => {
       animalId: "matriz-gemeos",
       eventId: "birth-twins",
       occurredAt: "2026-07-20T10:00:00.000Z",
-      data: { tipo: "parto" as const, dataParto: "2026-07-20", numeroCrias: 2 },
+      data: { tipo: "parto" as const, dataParto: "2026-07-20", numeroCrias: 2, crias: [{ localId: "fixture-calf-1", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }, { localId: "fixture-calf-2", identificacao: "", sexo: "M" as const, resultado: "vivo" as const }] },
     };
 
     const first = await registerReproductionGesture(input);
@@ -984,9 +1196,10 @@ describe("buildReproductionGesture", () => {
       data: {
         tipo: "parto" as const,
         dataParto: "2026-08-07",
+        dataOcorrencia: "2026-08-07", horaOcorrencia: "07:00",
         numeroCrias: 1,
         crias: [{
-          localId: "calf-timestamp-equivalent",
+          resultado: "vivo" as const, localId: "calf-timestamp-equivalent",
           identificacao: "C-TIMESTAMP",
           sexo: "F" as const,
         }],
@@ -1032,7 +1245,7 @@ describe("buildReproductionGesture", () => {
       animalId: "matriz-timestamp-different",
       eventId: "birth-timestamp-different",
       occurredAt: "2026-08-07T10:00:00.000Z",
-      data: { tipo: "parto" as const, dataParto: "2026-08-07", numeroCrias: 1 },
+      data: { tipo: "parto" as const, dataParto: "2026-08-07", dataOcorrencia: "2026-08-07", horaOcorrencia: "07:00", numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] },
     };
     await registerReproductionGesture(input);
     await db.event_eventos.update(input.eventId, {
@@ -1053,7 +1266,7 @@ describe("buildReproductionGesture", () => {
       animalId: "matriz-timestamp-invalid",
       eventId: "birth-timestamp-invalid",
       occurredAt: "2026-08-07T10:00:00.000Z",
-      data: { tipo: "parto" as const, dataParto: "2026-08-07", numeroCrias: 1 },
+      data: { tipo: "parto" as const, dataParto: "2026-08-07", dataOcorrencia: "2026-08-07", horaOcorrencia: "07:00", numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] },
     };
     await registerReproductionGesture(input);
     await db.event_eventos.update(input.eventId, { occurred_at: "invalid" });
@@ -1076,7 +1289,7 @@ describe("buildReproductionGesture", () => {
         tipo: "parto" as const,
         dataParto: "2026-07-20",
         numeroCrias: 1,
-        crias: [{ localId: "calf-conflict", identificacao: "C-1", sexo: "F" as const }],
+        crias: [{ resultado: "vivo" as const, localId: "calf-conflict", identificacao: "C-1", sexo: "F" as const }],
       },
     };
     await registerReproductionGesture(baseInput);
@@ -1108,7 +1321,7 @@ describe("buildReproductionGesture", () => {
           animalId: "matriz-birth-rollback",
           eventId: "birth-rollback",
           occurredAt: "2026-07-20T10:00:00.000Z",
-          data: { tipo: "parto", dataParto: "2026-07-20", numeroCrias: 1 },
+          data: { tipo: "parto", dataParto: "2026-07-20", numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] },
         }),
       ).rejects.toThrow("forced neonatal agenda failure");
     } finally {
@@ -1139,7 +1352,7 @@ describe("buildReproductionGesture", () => {
       prepareReproductionGesture({
         fazendaId: "farm-1",
         animalId: "matriz-other-farm",
-        data: { tipo: "parto", numeroCrias: 1 },
+        data: { tipo: "parto", numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }] },
       }),
     ).rejects.toMatchObject({
       issues: [expect.objectContaining({ code: "REPRO_PARTO_MOTHER_FARM_MISMATCH" })],
@@ -1160,7 +1373,7 @@ describe("buildReproductionGesture", () => {
         animalId: "matriz-episode-farm",
         data: {
           tipo: "parto",
-          numeroCrias: 1,
+          numeroCrias: 1, crias: [{ localId: "fixture-calf", identificacao: "", sexo: "F" as const, resultado: "vivo" as const }],
           episodeEventoId: "service-other-farm",
         },
       }),

@@ -200,7 +200,7 @@ async function seedReproductionBase() {
     paiId: FATHER_ID,
     data: {
       tipo: "parto", dataParto: "2026-04-11", numeroCrias: 1,
-      crias: [{ localId: "22222222-2222-4222-8222-222222222222", identificacao: "TMP-001", sexo: "F" }],
+      crias: [{ localId: "22222222-2222-4222-8222-222222222222", identificacao: "TMP-001", sexo: "F", resultado: "vivo" }],
     },
   });
   await createGesture(FARM_ID, birth.ops, {
@@ -228,9 +228,10 @@ describe("Fluxo E2E de parto -> pos-parto -> cria", () => {
     vi.stubEnv("VITE_SUPABASE_URL", "http://localhost:54321");
     vi.stubEnv("VITE_BACKEND_ENV", "development");
     await establishLocalOwnership({ user: { id: "user-neonatal-e2e" } } as never);
+    await db.local_ownership.update("local-session", { verified_farms: { [FARM_ID]: { role: "owner", verified_at: NOW } } });
     localStorage.setItem("rebanhosync:sanitario-v2-push", "local");
     await db.sync_sanitario_v2_cutovers.put({
-      key: `${FARM_ID}:2`, fazenda_id: FARM_ID, contract_version: 2, status: "APPLIED",
+      key: `${FARM_ID}:3`, fazenda_id: FARM_ID, contract_version: 3, status: "APPLIED",
       prepared_at: NOW, applying_at: NOW, applied_at: NOW, failed_at: null, last_error: null, updated_at: NOW,
     });
 
@@ -347,6 +348,7 @@ describe("Fluxo E2E de parto -> pos-parto -> cria", () => {
       });
     expect(heading).toBeInTheDocument();
     await settleUi();
+    expect(await screen.findByText("Nascimento em 11/04/2026")).toBeInTheDocument();
     const identificacaoInput = await screen.findByLabelText(/Identificacao final/i);
     expect(identificacaoInput).toHaveValue("TMP-001");
 
@@ -373,7 +375,7 @@ describe("Fluxo E2E de parto -> pos-parto -> cria", () => {
       { timeout: 5000 },
     );
     expect(mockedShowSuccess).toHaveBeenCalledWith(
-      expect.stringContaining("Execução registrada com sucesso. Pós-parto finalizado para 1 cria(s)."),
+      expect.stringContaining("Pós-parto finalizado para 1 cria(s)."),
     );
 
     await waitFor(async () => {
@@ -416,6 +418,8 @@ describe("Fluxo E2E de parto -> pos-parto -> cria", () => {
       registrationMode: "executed_fact" as const,
       confirmation: { userConfirmedExecution: true as const },
     };
+    // Test the execution guard after the valid planning cutover becomes unavailable.
+    await db.sync_sanitario_v2_cutovers.delete(`${FARM_ID}:3`);
     const protectedStores = [db.ops_sanitario_agenda_v2, db.ops_sanitario_agenda_animais_v2,
       db.event_eventos, db.event_eventos_sanitario, db.event_eventos_animais,
       db.state_insumo_movimentacoes, db.queue_gestures, db.queue_ops, db.local_sanitario_participacoes];

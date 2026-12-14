@@ -2,6 +2,7 @@ import { db, LOCAL_OWNERSHIP_KEY } from "@/lib/offline/db";
 import { getCurrentLocalReadOwnership } from "@/lib/offline/localReadBoundary";
 import { createGesture } from "@/lib/offline/ops";
 import { getLocalStoreName } from "@/lib/offline/tableMap";
+import { SANITARIO_V2_CONTRACT_VERSION, buildCreateAgendaOperation, validateSanitarioV2Enqueue, writeSanitarioV2Queue } from "@/lib/offline/sanitarioV2Cutover";
 import type {
   FarmRoleEnum,
   Operation,
@@ -76,7 +77,7 @@ async function sanitaryUnavailableReason(
   let reason: SanitaryUnavailableReason | undefined;
   if (role !== "owner" && role !== "manager") reason = "planning_forbidden";
   else if (!sync) reason = "gate_off";
-  else if ((await db.sync_sanitario_v2_cutovers.get(`${farmId}:2`))?.status !== "APPLIED") reason = "cutover_unavailable";
+  else if ((await db.sync_sanitario_v2_cutovers.get(`${farmId}:${SANITARIO_V2_CONTRACT_VERSION}`))?.status !== "APPLIED") reason = "cutover_unavailable";
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   if (!reason && drafts.some(draft => !uuid.test(draft.animal_id))) reason = "legacy_identity";
   return reason;
@@ -85,6 +86,40 @@ async function sanitaryUnavailableReason(
 function assertPostPartumPlanningContext(drafts: SanitarioAgendaCreateDraftV2[], sync: ReturnType<typeof readSanitaryPlanningSyncContextV2>) {
   if (drafts.length && readSanitaryPlanningSyncContextV2()?.projectRef !== sync?.projectRef)
     throw new Error("POSTPARTUM_PLANNING_CONTEXT_CHANGED");
+}
+
+async function promoteBirthIntentions(input: BuildPostPartumOpsInput, context: PostPartumContext) {
+  const sync = readSanitaryPlanningSyncContextV2();
+  if (await sanitaryUnavailableReason(context.role, sync, input.fazendaId, [])) return 0;
+  if (!sync) return 0;
+  const calfIds = new Set(input.calves.map(calf => calf.id));
+  const rows = await db.ops_sanitario_agenda_v2.where("fazenda_id").equals(input.fazendaId).toArray();
+  const participants = await db.ops_sanitario_agenda_animais_v2.where("fazenda_id").equals(input.fazendaId).toArray();
+  let count = 0;
+  for (const row of rows) {
+    const snapshot = row.metadata.birth_pending_snapshot_v1;
+    const birthId = row.metadata.birth_event_id;
+    if (typeof snapshot !== "string" || typeof birthId !== "string" || !row.client_tx_id) continue;
+    if (input.birthEventId && input.birthEventId !== birthId) continue;
+    const animals = participants.filter(animal => animal.agenda_id === row.id);
+    if (animals.length !== 1 || !calfIds.has(animals[0].animal_id)) continue;
+    const calf = await db.state_animais.get(animals[0].animal_id);
+    if (!calf || calf.fazenda_id !== input.fazendaId || calf.mae_id !== input.mother.id || calf.deleted_at || getBirthEventId(calf.payload) !== birthId) continue;
+    const birthGesture = await db.queue_gestures.get(row.client_tx_id);
+    const receipt = birthGesture?.operation_results?.find(result => result.matched && result.status === "APPLIED" && result.operation_identity?.event_id === birthId && result.operation_identity.fazenda_id === input.fazendaId && result.operation_identity.client_tx_id === row.client_tx_id && result.operation_identity.client_op_id === result.op_id && result.canonical_result?.status === "APPLIED" && result.canonical_result.fazenda_id === input.fazendaId && result.canonical_result.event_id === birthId && result.canonical_result.client_tx_id === row.client_tx_id && result.canonical_result.client_op_id === result.op_id);
+    if (!receipt || birthGesture?.fazenda_id !== input.fazendaId) continue;
+    const { birth_pending_snapshot_v1: _snapshot, ...metadata } = row.metadata;
+    const clean = { ...row, metadata };
+    if (JSON.stringify([clean, animals[0]]) !== snapshot || row.revision !== 0 || row.deleted_at || row.execution_evento_id) continue;
+    const txId = deterministicUuidFromText(JSON.stringify(["birth-agenda-promotion-v1", input.fazendaId, row.id]));
+    const envelope = buildCreateAgendaOperation({ clientTxId: txId, clientOpId: row.client_op_id, domainOpId: row.domain_op_id! }, clean, [animals[0].animal_id]);
+    await validateSanitarioV2Enqueue({ fazendaId: input.fazendaId, projectRef: sync.projectRef, operations: [envelope] });
+    await writeSanitarioV2Queue({ fazendaId: input.fazendaId, clientId: row.client_id, operations: [envelope] });
+    await db.ops_sanitario_agenda_v2.update(row.id, { metadata });
+    count++;
+  }
+  if (count && readSanitaryPlanningSyncContextV2()?.projectRef !== sync.projectRef) throw new Error("POSTPARTUM_PLANNING_CONTEXT_CHANGED");
+  return count;
 }
 
 /** Domain-scoped transaction; no change to the generic writer or old envelopes. */
@@ -146,6 +181,9 @@ export async function registerPostPartumGesture(
   return db.transaction("rw", stores, async () => {
     assertContext(context, readContext(), input.fazendaId);
     await assertPostPartumLocalOwner(context.userId);
+    await readPostPartumAnimals(input);
+    const promoted = await promoteBirthIntentions(input, context);
+    assertContext(context, readContext(), input.fazendaId);
     const previous = await db.queue_gestures.get(txId);
     if (previous) {
       if (previous.fazenda_id !== input.fazendaId)
@@ -157,7 +195,7 @@ export async function registerPostPartumGesture(
         umbigoCount: 0,
         agendaCount: 0,
         sanitary: {
-          created: 0,
+          created: promoted,
           unavailable: 0,
           reason: undefined as SanitaryUnavailableReason | undefined,
         },
@@ -269,7 +307,7 @@ export async function registerPostPartumGesture(
           (op) => op.table === "agenda_itens" && op.action === "INSERT",
         ).length + permittedDrafts.length,
       sanitary: {
-        created: permittedDrafts.length,
+        created: permittedDrafts.length + promoted,
         unavailable: reason ? drafts.length : 0,
         reason,
       },

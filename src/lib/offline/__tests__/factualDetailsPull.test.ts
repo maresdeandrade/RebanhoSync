@@ -82,6 +82,7 @@ async function clearStores() {
       db.event_eventos_ecc,
       db.event_eventos_pesagem,
       db.event_eventos_financeiro,
+      db.event_eventos_reproducao,
     ],
     async () => {
       await db.queue_ops.clear();
@@ -89,6 +90,7 @@ async function clearStores() {
       await db.event_eventos_ecc.clear();
       await db.event_eventos_pesagem.clear();
       await db.event_eventos_financeiro.clear();
+      await db.event_eventos_reproducao.clear();
     },
   );
 }
@@ -100,6 +102,19 @@ describe("standard factual detail pull", () => {
   });
 
   afterEach(clearStores);
+
+  it("preserva fato de parto rejeitado durante replace", async () => {
+    const event = baseEvent("rejected-birth", { dominio: "reproducao", observacoes: "local" });
+    await db.event_eventos.put(event as never);
+    const detail = { evento_id: event.id, fazenda_id: farm, tipo: "parto", payload: { numero_crias: 1, resultados_crias: ["vivo"] } };
+    await db.event_eventos_reproducao.put(detail as never);
+    const queued = pendingOperation("reproduction_v1", { event, detail, calves: [] });
+    await db.queue_ops.put({ ...queued, sync_state: "REJECTED" });
+    mocks.rows.set("eventos", [{ ...event, observacoes: "remote" }]);
+    await pullDataForFarm(farm, ["eventos", "eventos_reproducao"], { mode: "replace" });
+    expect(await db.event_eventos.get(event.id)).toMatchObject({ observacoes: "local" });
+    expect(await db.event_eventos_reproducao.get(event.id)).toMatchObject(detail);
+  });
 
   it("preserva a aquisição em sociedade após pull, replay e reabertura", async () => {
     mocks.rows.set("eventos", [

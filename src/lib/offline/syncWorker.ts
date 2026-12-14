@@ -13,7 +13,7 @@ import {
 } from "./syncDiagnostics";
 import { isMovementOperation } from "./movement";
 import { isLotPastureOperation } from "./lotPastureMovement";
-import { assessReproductionPredecessors, isReproductionCommandOperation, selectReproductionReadyOps } from "./reproductionCommand";
+import { assessReproductionPredecessors, hasPendingBirthForOperations, isReproductionCommandOperation, selectReproductionReadyOps } from "./reproductionCommand";
 import { recordReproductionResults, reconcileReproductionForFarm } from "./reproductionReconciliation";
 import { recoverLegacyReproductionGesture } from "./reproductionLegacyRecovery";
 import { recordLotPastureResults, reconcileLotPastureForFarm } from "./lotPastureReconciliation";
@@ -2528,6 +2528,10 @@ export async function processGesture(gesture: Gesture) {
     }
 
     let ops = sortOpsForSync(readyOps);
+    if (hasPendingBirthForOperations(ops, await db.queue_ops.toArray(), gesture.fazenda_id)) {
+      await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "REPRODUCTION_BIRTH_PREDECESSOR_PENDING" });
+      return;
+    }
     for (const op of ops.filter(isReproductionCommandOperation)) {
       const predecessor = await assessReproductionPredecessors(op);
       if (predecessor !== "READY") {

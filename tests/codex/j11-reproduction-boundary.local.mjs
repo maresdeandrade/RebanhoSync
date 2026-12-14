@@ -106,6 +106,58 @@ test("reproductive command blocks generic writes and persists the fact atomicall
       assert.equal(diagnosed.status, "APPLIED", JSON.stringify(diagnosed));
       await db.query("commit");
 
+      // J12: a committed live birth must include its animal identity in the same transaction.
+      const birthCow = randomUUID(), birthEvent = randomUUID(), calf = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [birthCow, farm, `cow-${birthCow}`]);
+      const j12Birth = { contract_version: 1, fazenda_id: farm, client_tx_id: randomUUID(), client_op_id: randomUUID(),
+        event: { id: birthEvent, animal_id: birthCow, occurred_at: "2026-05-01T15:00:00Z", payload: { occurrence_precision: "day", occurrence_date: "2026-05-01" } },
+        detail: { tipo: "parto", payload: { schema_version: 1, data_parto_real: "2026-05-01", numero_crias: 1, resultados_crias: ["vivo"] } },
+        calves: [{ id: calf, fazenda_id: farm, identificacao: `calf-${calf}`, sexo: "F", status: "ativo", mae_id: birthCow,
+          data_nascimento: "2026-05-01", origem: "nascimento", payload: { generated_from: "evento_parto", birth_event_id: birthEvent, ordem_cria: 1 } }] };
+      Object.assign(j12Birth.calves[0], { client_tx_id: j12Birth.client_tx_id, client_op_id: randomUUID(), client_id: "j12-fixture", client_recorded_at: "2026-05-02T12:00:00Z" });
+      const invalidSire = { ...j12Birth, detail: { ...j12Birth.detail, macho_id: birthCow }, calves: [{ ...j12Birth.calves[0], pai_id: birthCow }] };
+      await db.query("begin"); await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      assert.equal((await db.query("select public.apply_reproduction_command_v1($1::jsonb) as receipt", [invalidSire])).rows[0].receipt.reason_code, "REPRODUCTION_BIRTH_SIRE_INVALID");
+      await db.query("rollback");
+      const foreignFarm = randomUUID(), foreignSire = randomUUID(), youngerSire = randomUUID();
+      await db.query("insert into public.fazendas(id,nome,created_by) values($1,'Outra fazenda',$2)", [foreignFarm, user]);
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status,data_nascimento) values($1,$2,$3,'M','ativo','2020-01-01'),($4,$5,$6,'M','ativo','2026-05-02')", [foreignSire, foreignFarm, `foreign-${foreignSire}`, youngerSire, farm, `young-${youngerSire}`]);
+      for (const sire of [foreignSire, youngerSire]) {
+        const incompatible = { ...j12Birth, detail: { ...j12Birth.detail, macho_id: sire }, calves: [{ ...j12Birth.calves[0], pai_id: sire }] };
+        await db.query("begin"); await db.query("set local role authenticated");
+        await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        assert.equal((await db.query("select public.apply_reproduction_command_v1($1::jsonb) as receipt", [incompatible])).rows[0].receipt.reason_code, "REPRODUCTION_BIRTH_SIRE_INVALID");
+        await db.query("rollback");
+      }
+      const historicalSire = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status,data_nascimento) values($1,$2,$3,'M','vendido','2020-01-01')", [historicalSire, farm, `sire-${historicalSire}`]);
+      const confirmedSireBirth = { ...j12Birth, detail: { ...j12Birth.detail, macho_id: historicalSire }, calves: [{ ...j12Birth.calves[0], pai_id: historicalSire }] };
+      await db.query("begin"); await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      assert.equal((await db.query("select public.apply_reproduction_command_v1($1::jsonb) as receipt", [confirmedSireBirth])).rows[0].receipt.status, "APPLIED");
+      await db.query("rollback");
+      await db.query("begin");
+      await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      const birthReceipt = (await db.query("select public.apply_reproduction_command_v1($1::jsonb) as receipt", [j12Birth])).rows[0].receipt;
+      assert.equal(birthReceipt.status, "APPLIED", JSON.stringify(birthReceipt));
+      await db.query("commit");
+      assert.equal((await db.query("select count(*)::int as n from public.animais where id=$1 and mae_id=$2", [calf, birthCow])).rows[0].n, 1);
+      await db.query("begin"); await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      await assert.rejects(db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status,mae_id,origem,payload) values($1,$2,$3,'F','ativo',$4,'nascimento',$5)",
+        [randomUUID(), farm, `orphan-${randomUUID()}`, birthCow, { generated_from: "evento_parto", birth_event_id: birthEvent }]), /REPRODUCTION_BIRTH_COMMAND_REQUIRED/);
+      await db.query("rollback");
+      await db.query("begin"); await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      await assert.rejects(db.query("update public.animais set mae_id=null where id=$1", [calf]), /REPRODUCTION_BIRTH_IDENTITY_IMMUTABLE/);
+      await db.query("rollback");
+      await db.query("begin"); await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      await assert.rejects(db.query("update public.animais set payload=$2 where id=$1", [birthCow, { generated_from: "evento_parto", birth_event_id: birthEvent }]), /REPRODUCTION_BIRTH_IDENTITY_IMMUTABLE/);
+      await db.query("rollback");
+
       const nextService = (cow, id, date) => ({ contract_version: 1, fazenda_id: farm, client_tx_id: randomUUID(), client_op_id: randomUUID(), event: { id, animal_id: cow, occurred_at: `${date}T15:00:00.000Z`, payload: { occurrence_precision: "day", occurrence_date: date } }, detail: { tipo: "IA", macho_id: bull, payload: { schema_version: 1 } } });
       const execute = async (value) => {
         await db.query("begin");
@@ -115,6 +167,146 @@ test("reproductive command blocks generic writes and persists the fact atomicall
         await db.query("commit");
         return receipt;
       };
+      assert.equal((await execute(j12Birth)).replayed, true, "lost ACK must replay the same birth");
+      assert.equal((await db.query("select count(*)::int as n from public.animais where id=$1", [calf])).rows[0].n, 1);
+      const correctionId = randomUUID();
+      const birthCorrection = { ...j12Birth, client_tx_id: randomUUID(), client_op_id: randomUUID(),
+        event: { ...j12Birth.event, id: correctionId, corrige_evento_id: birthEvent, observacoes: "observação corrigida",
+          payload: { ...j12Birth.event.payload, reproduction_correction: { nature: "correction", corrected_event_id: birthEvent } } },
+        calves: [] };
+      assert.equal((await execute({ ...birthCorrection, detail: { ...birthCorrection.detail, payload: { ...birthCorrection.detail.payload, numero_crias: 2 } } })).reason_code,
+        "REPRODUCTION_BIRTH_CORRECTION_INVALID");
+      assert.equal((await execute({ ...birthCorrection, detail: { ...birthCorrection.detail, macho_id: bull } })).reason_code,
+        "REPRODUCTION_BIRTH_CORRECTION_INVALID", "a correction cannot invent paternity");
+      assert.equal((await execute({ ...birthCorrection, event: { ...birthCorrection.event,
+        payload: { reproduction_correction: { nature: "correction", corrected_event_id: birthEvent } } } })).reason_code,
+        "REPRODUCTION_BIRTH_CORRECTION_INVALID", "a correction cannot turn a day into an exact time");
+      assert.equal((await execute(birthCorrection)).status, "APPLIED");
+      assert.equal((await db.query("select count(*)::int as n from public.animais where id=$1", [calf])).rows[0].n, 1);
+      const collisionCow = randomUUID(), collisionEvent = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [collisionCow, farm, `collision-${collisionCow}`]);
+      const collision = { ...j12Birth, client_tx_id: randomUUID(), client_op_id: randomUUID(),
+        event: { ...j12Birth.event, id: collisionEvent, animal_id: collisionCow },
+        calves: [{ ...j12Birth.calves[0], mae_id: collisionCow, payload: { ...j12Birth.calves[0].payload, birth_event_id: collisionEvent } }] };
+      collision.calves[0].client_tx_id = collision.client_tx_id;
+      assert.equal((await execute(collision)).status, "CONFLICT");
+      assert.equal((await db.query("select count(*)::int as n from public.eventos where id=$1", [collisionEvent])).rows[0].n, 0, "calf collision must roll back event and receipt");
+      assert.equal((await db.query("select count(*)::int as n from public.reproduction_command_receipts where event_id=$1", [collisionEvent])).rows[0].n, 0);
+      const mixedCow = randomUUID(), mixedEvent = randomUUID(), mixedCalf = randomUUID(), mixedTx = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [mixedCow, farm, `mixed-${mixedCow}`]);
+      const mixed = { ...j12Birth, client_tx_id: mixedTx, client_op_id: randomUUID(),
+        event: { ...j12Birth.event, id: mixedEvent, animal_id: mixedCow },
+        detail: { ...j12Birth.detail, payload: { ...j12Birth.detail.payload, numero_crias: 2, resultados_crias: ["natimorto", "vivo"] } },
+        calves: [{ ...j12Birth.calves[0], id: mixedCalf, identificacao: `mixed-calf-${mixedCalf}`, mae_id: mixedCow, client_tx_id: mixedTx,
+          client_op_id: randomUUID(), payload: { generated_from: "evento_parto", birth_event_id: mixedEvent, ordem_cria: 2 } }] };
+      assert.equal((await execute(mixed)).status, "APPLIED");
+      assert.equal((await db.query("select count(*)::int n from public.animais where payload->>'birth_event_id'=$1", [mixedEvent])).rows[0].n, 1);
+      const noLiveCow = randomUUID(), noLiveEvent = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [noLiveCow, farm, `no-live-${noLiveCow}`]);
+      const noLive = { ...j12Birth, client_tx_id: randomUUID(), client_op_id: randomUUID(),
+        event: { ...j12Birth.event, id: noLiveEvent, animal_id: noLiveCow },
+        detail: { ...j12Birth.detail, payload: { ...j12Birth.detail.payload, resultados_crias: ["natimorto"], detalhes_natimortos: [{ ordem: 1, sexo: "M" }] } }, calves: [] };
+      assert.equal((await execute(noLive)).status, "APPLIED");
+      assert.equal((await db.query("select count(*)::int n from public.animais where payload->>'birth_event_id'=$1", [noLiveEvent])).rows[0].n, 0);
+      assert.deepEqual((await db.query("select payload->'detalhes_natimortos' as detalhes from public.eventos_reproducao where evento_id=$1", [noLiveEvent])).rows[0].detalhes, [{ ordem: 1, sexo: "M" }]);
+      const stillbornCorrection = { ...noLive, client_tx_id: randomUUID(), client_op_id: randomUUID(), event: { ...noLive.event,
+        id: randomUUID(), corrige_evento_id: noLiveEvent, observacoes: "observação corrigida",
+        payload: { ...noLive.event.payload, reproduction_correction: { nature: "correction", corrected_event_id: noLiveEvent } } } };
+      assert.equal((await execute({ ...stillbornCorrection, detail: { ...stillbornCorrection.detail, payload: { ...stillbornCorrection.detail.payload,
+        detalhes_natimortos: [{ ordem: 1, sexo: "F" }] } } })).reason_code, "REPRODUCTION_BIRTH_CORRECTION_INVALID");
+      assert.equal((await execute(stillbornCorrection)).status, "APPLIED");
+      const stillbornCorrection2 = { ...stillbornCorrection, client_tx_id: randomUUID(), client_op_id: randomUUID(), event: {
+        ...stillbornCorrection.event, id: randomUUID(), corrige_evento_id: stillbornCorrection.event.id,
+        payload: { ...stillbornCorrection.event.payload, reproduction_correction: { nature: "correction", corrected_event_id: stillbornCorrection.event.id } } } };
+      assert.equal((await execute(stillbornCorrection2)).status, "APPLIED");
+      assert.deepEqual((await db.query("select payload->'detalhes_natimortos' detalhes from public.eventos_reproducao where evento_id=$1", [stillbornCorrection2.event.id])).rows[0].detalhes, [{ ordem: 1, sexo: "M" }]);
+      const badStillbornCow = randomUUID(), badStillbornEvent = randomUUID(), badStillbornTx = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [badStillbornCow, farm, `bad-stillborn-${badStillbornCow}`]);
+      const badStillborn = { ...noLive, client_tx_id: badStillbornTx, client_op_id: randomUUID(),
+        event: { ...noLive.event, id: badStillbornEvent, animal_id: badStillbornCow },
+        detail: { ...noLive.detail, payload: { ...noLive.detail.payload, detalhes_natimortos: [{ ordem: 2, sexo: "M" }] } } };
+      assert.equal((await execute(badStillborn)).status, "REJECTED", "stillborn detail must refer to an actual stillborn result");
+      assert.equal((await db.query("select count(*)::int n from public.eventos where id=$1", [badStillbornEvent])).rows[0].n, 0);
+      for (const details of [[{ ordem: 1, sexo: "X" }], [{ ordem: 1, sexo: "M" }, { ordem: 1, sexo: "F" }], [{ ordem: "1.5", sexo: "M" }]]) {
+        const malformed = { ...badStillborn, event: { ...badStillborn.event, id: randomUUID() }, client_tx_id: randomUUID(), client_op_id: randomUUID(),
+          detail: { ...badStillborn.detail, payload: { ...badStillborn.detail.payload, detalhes_natimortos: details } } };
+        assert.equal((await execute(malformed)).status, "REJECTED");
+        assert.equal((await db.query("select count(*)::int n from public.eventos where id=$1", [malformed.event.id])).rows[0].n, 0);
+      }
+      const raceCow = randomUUID(), raceService = randomUUID(), raceBirth = randomUUID(), raceBirthTx = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [raceCow, farm, `race-${raceCow}`]);
+      assert.equal((await execute(nextService(raceCow, raceService, "2025-07-22"))).status, "APPLIED");
+      const raceBirthCommand = { ...noLive, client_tx_id: raceBirthTx, client_op_id: randomUUID(),
+        event: { ...noLive.event, id: raceBirth, animal_id: raceCow },
+        detail: { ...noLive.detail, payload: { ...noLive.detail.payload, episode_evento_id: raceService } } };
+      assert.equal((await execute(raceBirthCommand)).status, "APPLIED");
+      const revisionBeforeLaterFact = (await db.query("select revision from public.animais where id=$1", [raceCow])).rows[0].revision;
+      await db.query("begin"); await db.query("set local role authenticated");
+      await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+      assert.equal((await db.query("update public.animais set payload=$2,client_tx_id=$3 where id=$1 and revision=$4", [raceCow, { taxonomy_facts: { schema_version: 1, prenhez_confirmada: false, data_ultimo_parto: "2026-05-01" } }, raceBirthTx, revisionBeforeLaterFact])).rowCount, 1);
+      await db.query("rollback");
+      const raceOther = new pg.Client({ host: "127.0.0.1", port, user: "supabase_admin", database: "rebanhosync_c02_p11" });
+      await raceOther.connect();
+      try {
+        await raceOther.query("begin"); await raceOther.query("set local role authenticated");
+        await raceOther.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        assert.equal((await raceOther.query("select public.apply_reproduction_command_v1($1::jsonb) receipt", [nextService(raceCow, randomUUID(), "2026-06-20")])).rows[0].receipt.status, "APPLIED");
+        await raceOther.query("reset role");
+        const pid = (await db.query("select pg_backend_pid() pid")).rows[0].pid;
+        await db.query("begin"); await db.query("set local role authenticated");
+        await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        const pendingProjection = db.query("update public.animais set payload=$2,client_tx_id=$3 where id=$1 and revision=$4", [raceCow, { taxonomy_facts: { schema_version: 1, prenhez_confirmada: false, data_ultimo_parto: "2026-05-01" } }, raceBirthTx, revisionBeforeLaterFact]).then(() => null, error => error);
+        let waiting = false;
+        for (let i = 0; i < 100 && !waiting; i++) {
+          waiting = (await raceOther.query("select wait_event_type='Lock' waiting from pg_stat_activity where pid=$1", [pid])).rows[0]?.waiting === true;
+          if (!waiting) await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        assert.equal(waiting, true, "projection must wait for the reproductive transaction");
+        await raceOther.query("commit");
+        const projectionError = await pendingProjection;
+        assert.match(projectionError?.message ?? "", /REPRODUCTION_PROJECTION_STALE/);
+        await db.query("rollback");
+        assert.equal((await db.query("select revision from public.animais where id=$1", [raceCow])).rows[0].revision, revisionBeforeLaterFact);
+        const historyIds = (await db.query("select jsonb_agg(id::text order by id::text) ids from public.eventos where fazenda_id=$1 and animal_id=$2 and dominio='reproducao' and deleted_at is null", [farm, raceCow])).rows[0].ids;
+        await db.query("begin"); await db.query("set local role authenticated");
+        await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        const rebuilt = { taxonomy_facts: { schema_version: 1, data_ultimo_parto: "2026-05-01" }, __reproduction_history_ids: historyIds };
+        assert.equal((await db.query("update public.animais set payload=$2,client_tx_id=$3 where id=$1 and revision=$4", [raceCow, rebuilt, raceBirthTx, revisionBeforeLaterFact])).rowCount, 1);
+        assert.equal((await db.query("select payload ? '__reproduction_history_ids' stored from public.animais where id=$1", [raceCow])).rows[0].stored, false);
+        await db.query("rollback");
+        await db.query("begin"); await db.query("set local role authenticated");
+        await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        await assert.rejects(db.query("update public.animais set payload=$2,client_tx_id=$3 where id=$1 and revision=$4", [raceCow, { ...rebuilt, __reproduction_history_ids: historyIds.slice(0, -1) }, raceBirthTx, revisionBeforeLaterFact]), /REPRODUCTION_PROJECTION_STALE/);
+        await db.query("rollback");
+        await raceOther.query("begin"); await raceOther.query("set local role authenticated");
+        await raceOther.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        assert.equal((await raceOther.query("select public.apply_reproduction_command_v1($1::jsonb) receipt", [nextService(raceCow, randomUUID(), "2026-07-20")])).rows[0].receipt.status, "APPLIED");
+        await raceOther.query("commit");
+        await db.query("begin"); await db.query("set local role authenticated");
+        await db.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+        await assert.rejects(db.query("update public.animais set payload=$2,client_tx_id=$3 where id=$1 and revision=$4", [raceCow, rebuilt, raceBirthTx, revisionBeforeLaterFact]), /REPRODUCTION_PROJECTION_STALE/);
+        await db.query("rollback");
+      } finally { await raceOther.end(); }
+      const concurrentBirthCow = randomUUID(), concurrentBirthEvent = randomUUID(), concurrentCalf = randomUUID(), concurrentTx = randomUUID();
+      await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,$3,'F','ativo')", [concurrentBirthCow, farm, `concurrent-birth-${concurrentBirthCow}`]);
+      const concurrentBirth = { ...j12Birth, client_tx_id: concurrentTx, client_op_id: randomUUID(),
+        event: { ...j12Birth.event, id: concurrentBirthEvent, animal_id: concurrentBirthCow },
+        calves: [{ ...j12Birth.calves[0], id: concurrentCalf, identificacao: `concurrent-calf-${concurrentCalf}`, mae_id: concurrentBirthCow,
+          client_tx_id: concurrentTx, client_op_id: randomUUID(), payload: { generated_from: "evento_parto", birth_event_id: concurrentBirthEvent, ordem_cria: 1 } }] };
+      const concurrentDb = new pg.Client({ host: "127.0.0.1", port, user: "supabase_admin", database: "rebanhosync_c02_p11" });
+      await concurrentDb.connect();
+      try {
+        const executeConcurrent = async connection => {
+          await connection.query("begin"); await connection.query("set local role authenticated");
+          await connection.query("select set_config('request.jwt.claim.sub',$1,true)", [user]);
+          const receipt = (await connection.query("select public.apply_reproduction_command_v1($1::jsonb) receipt", [concurrentBirth])).rows[0].receipt;
+          await connection.query("commit"); return receipt;
+        };
+        const receipts = await Promise.all([executeConcurrent(db), executeConcurrent(concurrentDb)]);
+        assert.deepEqual(receipts.map(receipt => receipt.status), ["APPLIED", "APPLIED"]);
+        assert.equal(receipts.filter(receipt => receipt.replayed).length, 1);
+        assert.equal((await db.query("select count(*)::int n from public.animais where id=$1", [concurrentCalf])).rows[0].n, 1);
+      } finally { await concurrentDb.end(); }
       assert.equal((await execute(nextService(animal, randomUUID(), "2026-04-01"))).status, "REJECTED", "confirmed pregnancy must be preserved");
       const openCow = randomUUID(), firstService = randomUUID();
       await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,'J11 open cow','F','ativo')", [openCow, farm]);
@@ -205,10 +397,10 @@ test("reproductive command blocks generic writes and persists the fact atomicall
       const birthEpisode = randomUUID();
       assert.equal((await execute(nextService(openCow, birthEpisode, "2026-05-01"))).status, "APPLIED");
       const birth = { ...loss, client_tx_id: randomUUID(), client_op_id: randomUUID(), event: { id: randomUUID(), animal_id: openCow, occurred_at: "2026-10-01T15:00:00.000Z", payload: {} }, detail: { tipo: "parto", payload: { schema_version: 1, episode_evento_id: birthEpisode } } };
-      assert.equal((await execute(birth)).status, "APPLIED", "birth writer must remain supported");
+      assert.equal((await execute(birth)).reason_code, "REPRODUCTION_BIRTH_INVALID", "legacy birth without outcomes must fail closed");
       const unlinkedCow = randomUUID();
       await db.query("insert into public.animais(id,fazenda_id,identificacao,sexo,status) values($1,$2,'J11 historical birth cow','F','ativo')", [unlinkedCow, farm]);
-      const unlinkedBirth = { ...birth, client_tx_id: randomUUID(), client_op_id: randomUUID(), event: { ...birth.event, id: randomUUID(), animal_id: unlinkedCow }, detail: { tipo: "parto", payload: { schema_version: 1, episode_link_method: "unlinked" } } };
+      const unlinkedBirth = { ...birth, client_tx_id: randomUUID(), client_op_id: randomUUID(), event: { ...birth.event, id: randomUUID(), animal_id: unlinkedCow }, detail: { tipo: "parto", payload: { schema_version: 1, episode_link_method: "unlinked", data_parto_real: "2026-10-01", numero_crias: 1, resultados_crias: ["natimorto"] } }, calves: [] };
       assert.equal((await execute(unlinkedBirth)).status, "APPLIED", "a historical birth with no known episode remains a factual event");
 
       const rollbackCow = randomUUID(), rollbackEvent = randomUUID();
