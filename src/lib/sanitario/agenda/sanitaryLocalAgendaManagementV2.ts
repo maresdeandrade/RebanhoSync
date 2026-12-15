@@ -55,6 +55,7 @@ export type SanitaryLocalAgendaListItemV2 = {
   target: SanitaryAgendaTargetV2;
   canManage: boolean;
   canExecute: boolean;
+  neonatal?: boolean;
   reconciliationPending?: boolean;
   forecast?: SanitaryAgendaForecastV2;
   indicators?: SanitaryPlanRealizedIndicatorsV2;
@@ -443,19 +444,19 @@ export async function listLocalSanitaryAgendasV2(
         })),
         target: targetForAgenda(agenda, entries, animalsById, lotsById),
         canManage: agenda.status === "programada" && !hasExecution,
+        neonatal: Boolean(neonatal),
         canExecute:
           SANITARIO_V3_EXECUTION_ENABLED &&
           agenda.status === "programada" &&
           Boolean(agenda.obrigacao_origem_agenda_id) &&
-          !birthNeonatalAgendaOrigin(agenda) &&
           entries.length > 0 &&
-          sanitaryProtocolExecutionRejectionsV2(
+          (Boolean(neonatal) || sanitaryProtocolExecutionRejectionsV2(
             agenda,
             protocolsById.get(agenda.protocolo_id ?? ""),
             protocolItemsById.get(agenda.protocol_item_version_id ?? ""),
             farmConfig?.deleted_at ? null : farmConfig?.uf,
             "executed_fact",
-          ).length === 0,
+          ).length === 0),
       };
     })
     .sort((left, right) => left.plannedFor.localeCompare(right.plannedFor));

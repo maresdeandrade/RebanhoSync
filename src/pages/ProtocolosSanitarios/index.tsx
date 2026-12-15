@@ -299,10 +299,10 @@ const ProtocolosSanitarios = () => {
       })),
     );
     if (isCompleteSanitaryExecutionBatch(payloads, result)) {
-      toast.success("Execução sanitária confirmada para todas as agendas. A leitura local será atualizada.");
+      toast.success("Execução sanitária salva neste aparelho e aguardando sincronização.");
     } else if (result.executedCount > 0) {
       toast.warning(
-        `Execução parcial: ${result.executedCount} fato(s) confirmado(s), ${result.failedCount} falha(s) e ${result.notExecutedCount} não executado(s). Consulte o resultado por Agenda.`,
+        `Execução parcial: ${result.executedCount} fato(s) salvo(s) localmente, ${result.failedCount} falha(s) e ${result.notExecutedCount} não executado(s). Consulte o resultado por Agenda.`,
       );
     } else if (result.retryAvailableCount > 0) {
       toast.warning(`Nenhuma execução foi confirmada; ${result.retryAvailableCount} agenda(s) podem ser reenviadas com a mesma identidade.`);

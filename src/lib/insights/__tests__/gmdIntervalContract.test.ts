@@ -92,6 +92,27 @@ function twoObservationInput(): SelectFactualGmdIntervalInput {
 }
 
 describe("selectFactualGmdInterval", () => {
+  it("uses civil days when a measurement has day precision", () => {
+    const result = selectFactualGmdInterval(input({ events: [
+      event("a", "2026-03-01T15:00:00Z", { payload: { occurrence_precision: "day", occurrence_date: "2026-03-01" } }),
+      event("b", "2026-03-11T22:00:00Z"),
+    ], weightDetails: [detail("a", 300), detail("b", 320)] }));
+    expect(result).toMatchObject({ status: "READY", interval: { intervalDays: 10 } });
+  });
+  it("includes a day-only weighing on a matching civil reference date", () => {
+    const result = selectFactualGmdInterval(input({ referenceDate: "2026-03-11", events: [
+      event("a", "2026-03-01T15:00:00Z", { payload: { occurrence_precision: "day", occurrence_date: "2026-03-01" } }),
+      event("b", "2026-03-11T15:00:00Z", { payload: { occurrence_precision: "day", occurrence_date: "2026-03-11" } }),
+    ], weightDetails: [detail("a", 300), detail("b", 320)] }));
+    expect(result).toMatchObject({ status: "READY", interval: { intervalDays: 10 } });
+  });
+  it("does not invent an order between a day-only and timed weighing on the same day", () => {
+    const result = selectFactualGmdInterval(input({ events: [
+      event("a", "2026-03-01T15:00:00Z", { payload: { occurrence_precision: "day", occurrence_date: "2026-03-01" } }),
+      event("b", "2026-03-01T18:00:00Z"),
+    ], weightDetails: [detail("a", 300), detail("b", 320)] }));
+    expect(result.status).toBe("CONFLICT");
+  });
   it("returns insufficient observations when none exist", () => {
     expect(selectFactualGmdInterval(input())).toMatchObject({
       status: "INSUFFICIENT_OBSERVATIONS",

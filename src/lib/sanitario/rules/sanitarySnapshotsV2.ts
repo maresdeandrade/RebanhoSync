@@ -91,6 +91,8 @@ export type OperationalWithdrawalSnapshotV2 = {
   productId: string;
   productCatalogUpdatedAt: string | null;
   factualReferenceAt: string;
+  occurrencePrecision?: "day";
+  calculationReferenceAt?: string;
   timezone: "America/Sao_Paulo";
   results: OperationalWithdrawalPurposeResultV2[];
   limitations: string[];

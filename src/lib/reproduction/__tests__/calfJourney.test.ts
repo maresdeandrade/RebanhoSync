@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 vi.mock("@/lib/supabase", () => ({ supabase: {} }));
 import type { AgendaItem, Animal } from "@/lib/offline/types";
+import { evaluateNutritionalInventoryConsumptionReadiness } from "@/lib/inventory/inventoryContracts";
 import {
   buildCalfJourneyAgendaOps,
   buildCalfJourneyCompletionOps,
@@ -153,8 +154,8 @@ describe("calfJourney", () => {
     });
   });
 
-  it("classifies the calf as weaned after a completed weaning marker", () => {
-    const stage = getCalfJourneyStage(createCalf(), [
+  it("does not classify a completed agenda or payload alone as a weaning fact", () => {
+    const stage = getCalfJourneyStage(createCalf({ payload: { weaning: { completed_at: "2026-10-28", event_id: "event-1" } } }), [
       createAgendaItem({
         tipo: "desmame",
         status: "concluido",
@@ -165,7 +166,15 @@ describe("calfJourney", () => {
       }),
     ]);
 
-    expect(stage.key).toBe("desmamado");
+    expect(stage.key).not.toBe("desmamado");
+  });
+
+  it("classifies weaning only from an active event belonging to the calf and farm", () => {
+    const event = { id: "event-1", fazenda_id: "farm-1", animal_id: "cria-1", dominio: "nutricao" as const,
+      deleted_at: null, payload: { journey: "cria", milestone_key: "desmame", procedimento: "desmame" } };
+    expect(getCalfJourneyStage(createCalf(), [], [event]).key).toBe("desmamado");
+    expect(getCalfJourneyStage(createCalf(), [], [{ ...event, fazenda_id: "other" }]).key).not.toBe("desmamado");
+    expect(getCalfJourneyStage(createCalf(), [], [{ ...event, deleted_at: "2026-01-01" }]).key).not.toBe("desmamado");
   });
 
   it.each(["pesagem_d7", "pesagem_d30"])("preserves the supplied %s event and links when rebuilding the same command", (tipo) => {
@@ -200,7 +209,14 @@ describe("calfJourney", () => {
     const first = buildCalfJourneyCompletionOps(input);
     expect(first.linkedEventId).toBe(input.eventId);
     expect(first.ops.find(op => op.table === "eventos_nutricao")?.record.evento_id).toBe(input.eventId);
+    expect(first.ops.find(op => op.table === "eventos_nutricao")?.record.quantidade_kg).toBeNull();
+    expect(evaluateNutritionalInventoryConsumptionReadiness({
+      event: { id: input.eventId, dominio: "nutricao", deleted_at: null },
+      nutricaoDetail: { evento_id: input.eventId, quantidade_kg: null },
+    }).canCreateManualMovement).toBe(false);
     const movement = first.ops.find(op => op.table === "movement_v1")!;
+    expect(movement.record.source_task_id).toBeNull();
+    expect(movement.record.payload.weaning_event_id).toBe(input.eventId);
     expect(movement.record.event_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
     expect(movement.record.event_id).not.toBe(input.eventId);
     expect(first.ops.find(op => op.table === "animais")?.record.payload.weaning.event_id).toBe(input.eventId);

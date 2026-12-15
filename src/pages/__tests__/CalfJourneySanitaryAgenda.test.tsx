@@ -117,6 +117,18 @@ it("persists one durable D7 command through the actual milestone caller, includi
     cleanup();
   });
 });
+it("records D90 from the calf chart using an explicitly entered day", async () => {
+  open("calf");
+  const button = await screen.findByRole("button", { name: "Registrar pesagem d90" });
+  await act(async () => {
+    fireEvent.change(screen.getAllByLabelText("Data da pesagem")[0], { target: { value: "2026-06-30" } });
+    fireEvent.change(screen.getAllByLabelText("Peso (kg)")[0], { target: { value: "105" } });
+  });
+  await act(async () => {
+    fireEvent.click(button);
+    await vi.waitFor(async () => expect((await db.queue_ops.toArray()).some(op => op.record?.event?.payload?.milestone_key === "pesagem_d90")).toBe(true));
+  });
+});
 
 function open(kind: "postpartum" | "calf") {
   render(

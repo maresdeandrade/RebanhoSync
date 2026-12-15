@@ -170,6 +170,8 @@ function assertAllowedOfflinePushSurface(op: OperationInput) {
 }
 
 type CreateGestureOptions = {
+  /** Explicit client recording instant shared by a compound command's effects. */
+  clientRecordedAt?: string;
   validateContext?: () => void;
   requiredOwnerUserId?: string;
   enforceOperationalMovementEligibility?: boolean;
@@ -420,7 +422,8 @@ export const createGesture = async (
   }
 
   const client_tx_id = options.clientTxId ?? crypto.randomUUID();
-  const client_recorded_at = new Date().toISOString();
+  const client_recorded_at = options.clientRecordedAt ?? new Date().toISOString();
+  if (!Number.isFinite(Date.parse(client_recorded_at))) throw new Error("CLIENT_RECORDED_AT_INVALID");
   let client_id: string;
   try {
     client_id = getClientId();
@@ -1036,6 +1039,7 @@ function assertSanitaryRetryContract(operation: Operation) {
 export async function retryRejectedOperation(rejection: Rejection) {
   const operation = await db.queue_ops.get(rejection.client_op_id);
   if (!operation) throw new Error("REJECTED_OPERATION_NOT_AVAILABLE");
+  if (operation.table === "calf_journey_v1") throw new Error("CALF_JOURNEY_REVIEW_REQUIRED");
   if (operation.reproduction_projection_event_id && operation.table === "animais" && operation.action === "UPDATE") {
     if (operation.blocked_reason === "STATE_REVISION_CONFLICT" || operation.blocked_reason === "REPRODUCTION_PROJECTION_STALE") {
       const { rebaseRejectedBirthProjection } = await import("./reproductionProjectionRecovery");

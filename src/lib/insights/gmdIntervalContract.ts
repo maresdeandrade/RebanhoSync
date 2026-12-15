@@ -1,5 +1,6 @@
 import {
   selectObservedWeightEvidence,
+  civilWeightDate,
   type ObservedWeightConflict,
   type ObservedWeightLimitation,
   type ObservedWeightObservation,
@@ -119,8 +120,10 @@ export function selectFactualGmdInterval(
 
   const initial = evidence.observations[evidence.observations.length - 2];
   const final = evidence.observations[evidence.observations.length - 1];
-  const intervalDays =
-    (Date.parse(final.measuredAt) - Date.parse(initial.measuredAt)) / DAY_MS;
+  const intervalDays = initial.occurrenceDate || final.occurrenceDate
+    ? (Date.parse(`${final.occurrenceDate ?? civilWeightDate(final.measuredAt)}T00:00:00Z`) -
+       Date.parse(`${initial.occurrenceDate ?? civilWeightDate(initial.measuredAt)}T00:00:00Z`)) / DAY_MS
+    : (Date.parse(final.measuredAt) - Date.parse(initial.measuredAt)) / DAY_MS;
   if (intervalDays <= 0) {
     return {
       status: "INVALID_INTERVAL",

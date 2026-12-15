@@ -1,3 +1,4 @@
+import { nominalWithdrawalDate as nominalDate, calculateWithdrawalEnd, withdrawalDayBounds } from "./withdrawalTime";
 import type {
   SanitarioFonteCoberturaCampoLocalV2,
   SanitarioFonteTecnicaLocalV2,
@@ -29,6 +30,7 @@ export type BuildOperationalWithdrawalSnapshotInputV2 = {
   productId: string;
   productCatalogUpdatedAt: string | null;
   factualReferenceAt: string;
+  occurrencePrecision?: "day";
   route: string;
   doseBasis: SanitarioTechnicalDoseBasisV2;
   animals: OperationalWithdrawalAnimalContextV2[];
@@ -65,71 +67,10 @@ function sourceRef(source: SanitarioFonteTecnicaLocalV2): SanitarySourceRefV2 {
   };
 }
 
-function nominalDate(iso: string): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: WITHDRAWAL_TIMEZONE,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(iso));
-  const value = (type: Intl.DateTimeFormatPartTypes) =>
-    parts.find((part) => part.type === type)?.value ?? "";
-  return `${value("year")}-${value("month")}-${value("day")}`;
-}
-
-function addNominalDays(date: string, days: number): string {
-  const [year, month, day] = date.split("-").map(Number);
-  const result = new Date(Date.UTC(year, month - 1, day + days));
-  return result.toISOString().slice(0, 10);
-}
-
-function localMidnightUtc(date: string): number {
-  const [year, month, day] = date.split("-").map(Number);
-  const target = Date.UTC(year, month - 1, day);
-  let candidate = target;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: WITHDRAWAL_TIMEZONE,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hourCycle: "h23",
-    }).formatToParts(new Date(candidate));
-    const value = (type: Intl.DateTimeFormatPartTypes) =>
-      Number(parts.find((part) => part.type === type)?.value ?? 0);
-    const represented = Date.UTC(
-      value("year"),
-      value("month") - 1,
-      value("day"),
-      value("hour"),
-      value("minute"),
-      value("second"),
-    );
-    candidate += target - represented;
-  }
-  return candidate;
-}
-
 export function calculateOperationalWithdrawalEndV2(input: {
-  factualReferenceAt: string;
-  value: number;
-  unit: "days" | "hours";
+  factualReferenceAt: string; value: number; unit: "days" | "hours";
 }): { endsAt: string; endsOn: string } {
-  if (!Number.isInteger(input.value) || input.value <= 0) {
-    throw new Error("SANITARY_WITHDRAWAL_PERIOD_INVALID");
-  }
-  if (input.unit === "hours") {
-    const endsAt = new Date(
-      new Date(input.factualReferenceAt).getTime() + input.value * 60 * 60 * 1_000,
-    ).toISOString();
-    return { endsAt, endsOn: nominalDate(endsAt) };
-  }
-  const endsOn = addNominalDays(nominalDate(input.factualReferenceAt), input.value);
-  const nextDay = addNominalDays(endsOn, 1);
-  return { endsAt: new Date(localMidnightUtc(nextDay) - 1).toISOString(), endsOn };
+  return calculateWithdrawalEnd(input.factualReferenceAt, input.value, input.unit);
 }
 
 function purposeValues(rule: SanitarioProdutoCarenciaRuleLocalV2, purpose: "meat" | "milk") {
@@ -178,7 +119,7 @@ function unknownResult(
     state,
     reason,
     period: null,
-    startsAt: input.factualReferenceAt,
+    startsAt: input.occurrencePrecision === "day" ? withdrawalDayBounds(input.factualReferenceAt).start : input.factualReferenceAt,
     endsAt: null,
     endsOn: null,
     endInclusivity: "inclusive",
@@ -241,7 +182,7 @@ function resultForPurpose(
       : null);
   const common = {
     purpose,
-    startsAt: input.factualReferenceAt,
+    startsAt: input.occurrencePrecision === "day" ? withdrawalDayBounds(input.factualReferenceAt).start : input.factualReferenceAt,
     endInclusivity: "inclusive" as const,
     ruleId: selected.id,
     equivalentRuleIds: applicable.map((rule) => rule.id).sort(),
@@ -278,7 +219,7 @@ function resultForPurpose(
     return unknownResult(input, animal, purpose, "unknown", "purpose_not_explicitly_covered");
   }
   const calculated = calculateOperationalWithdrawalEndV2({
-    factualReferenceAt: input.factualReferenceAt,
+    factualReferenceAt: input.occurrencePrecision === "day" ? withdrawalDayBounds(input.factualReferenceAt).end : input.factualReferenceAt,
     ...period,
   });
   return { ...common, state: "calculated", reason: "explicit_period", period, ...calculated };
@@ -300,6 +241,7 @@ export function buildOperationalWithdrawalSnapshotV2(
     productId: input.productId,
     productCatalogUpdatedAt: input.productCatalogUpdatedAt,
     factualReferenceAt: input.factualReferenceAt,
+    ...(input.occurrencePrecision === "day" ? { occurrencePrecision: "day" as const, calculationReferenceAt: withdrawalDayBounds(input.factualReferenceAt).end } : {}),
     timezone: WITHDRAWAL_TIMEZONE,
     results,
     limitations: Array.from(new Set(results

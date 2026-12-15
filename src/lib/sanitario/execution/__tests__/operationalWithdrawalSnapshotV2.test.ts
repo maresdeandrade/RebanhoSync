@@ -277,6 +277,14 @@ describe("operational withdrawal snapshot v2", () => {
     expect(calculateOperationalWithdrawalEndV2({ factualReferenceAt: "2026-07-03T01:30:00.000Z", value: 2, unit: "days" }))
       .toEqual({ endsOn: "2026-07-04", endsAt: "2026-07-05T02:59:59.999Z" });
   });
+  it("keeps the factual day precision and uses its latest possible instant for hourly withdrawal", () => {
+    const value = buildOperationalWithdrawalSnapshotV2(input({ factualReferenceAt: "2026-07-02T15:00:00.000Z",
+      occurrencePrecision: "day", rules: [rule({ milk_days: null, milk_hours: 36 })] }));
+    expect(value).toMatchObject({ factualReferenceAt: "2026-07-02T15:00:00.000Z", occurrencePrecision: "day",
+      calculationReferenceAt: "2026-07-03T02:59:59.999Z" });
+    expect(value.results.find(result => result.purpose === "milk")).toMatchObject({ startsAt: "2026-07-02T03:00:00.000Z",
+      endsAt: "2026-07-04T14:59:59.999Z" });
+  });
 
   it("mantém resultados próprios para animais com espécies diferentes", () => {
     const value = buildOperationalWithdrawalSnapshotV2(input({

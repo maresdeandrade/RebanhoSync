@@ -20,7 +20,7 @@ const now = "2026-04-01T12:00:00.000Z";
 let calf: Animal;
 let farmContext: string | null;
 const request = (agendaId: string, day = 1) => ({
-  fazendaId: farm, agendaId, clientOpId: `central:${agendaId}`,
+  fazendaId: farm, agendaId, clientOpId: deterministicUuidFromText(`central:${agendaId}`),
   executedAt: `2026-04-0${day}T12:00:00.000Z`, registrationMode: "executed_fact" as const,
   confirmation: { userConfirmedExecution: true as const },
   assertCurrentContext: () => { if (farmContext !== farm) throw new Error("FARM_CHANGED"); },
@@ -48,6 +48,19 @@ beforeEach(async () => {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
 describe("execução neonatal canônica", () => {
+  it("preserves an explicitly day-only retrospective occurrence in the canonical command", async () => {
+    const row = (await db.ops_sanitario_agenda_v2.toArray())[0];
+    const result = await executeSanitaryAgendaV2({ ...request(row.id), executedAt: "2026-04-02", occurrencePrecision: "day" });
+    expect(await db.event_eventos.get(result.eventId)).toMatchObject({ occurred_at: "2026-04-02T15:00:00.000Z",
+      payload: { occurrence_precision: "day", occurrence_date: "2026-04-02" } });
+    const command = (await db.queue_ops.toArray()).find(op => op.record.command === "apply_factual_core");
+    expect(command?.record.payload.event.payload).toMatchObject({ occurrence_precision: "day", occurrence_date: "2026-04-02" });
+  });
+  it("rejects a day-only neonatal occurrence before birth", async () => {
+    const row = (await db.ops_sanitario_agenda_v2.toArray())[0];
+    await expect(executeSanitaryAgendaV2({ ...request(row.id), executedAt: "2026-03-31", occurrencePrecision: "day" })).rejects.toThrow("execution_before_birth");
+    expect(await db.event_eventos_sanitario.count()).toBe(0);
+  });
   it("distinguishes all daily intentions and the review in Central execution groups", async () => {
     const agendas=await db.ops_sanitario_agenda_v2.toArray();
     expect(agendas.every(row=>row.obrigacao_origem_agenda_id===row.id)).toBe(true);
@@ -55,7 +68,7 @@ describe("execução neonatal canônica", () => {
     expect(targets.every(row=>row.obrigacao_origem_agenda_id===row.agenda_id)).toBe(true);
     const items = await listLocalSanitaryAgendasV2(farm);
     expect(items.map(item => item.itemLabel)).toEqual(["Cura do umbigo · D0", "Cura do umbigo · D1", "Cura do umbigo · D2", "Revisão neonatal"]);
-    expect(items.every(item => !item.canExecute && item.protocolId === null && item.itemKey === null)).toBe(true);
+    expect(items.every(item => item.canExecute && item.neonatal && item.protocolId === null && item.itemKey === null)).toBe(true);
   });
   it("executes D0/D1/D2 individually with one fact, animal link and stable sync command per intention", async () => {
     const rows = (await db.ops_sanitario_agenda_v2.toArray()).filter(row => row.acao_sanitaria === "cura_umbigo").sort((a,b) => a.data_programada.localeCompare(b.data_programada));
@@ -94,6 +107,14 @@ describe("execução neonatal canônica", () => {
     expect(built.ops.filter(op => op.table === "eventos_sanitario")).toHaveLength(0);
     expect(built.ops.filter(op => op.table === "agenda_itens" && op.action === "UPDATE")).toHaveLength(0);
   });
+  it("does not report a rejected neonatal operation as a successful replay", async () => {
+    const row = (await db.ops_sanitario_agenda_v2.toArray())[0];
+    const result = await executeSanitaryAgendaV2(request(row.id));
+    const operation = (await db.queue_ops.toArray()).find(op => op.record?.payload?.event?.id === result.eventId)!;
+    await db.queue_ops.update(operation.client_op_id, { sync_state: "REJECTED" });
+    await expect(executeSanitaryAgendaV2(request(row.id))).rejects.toThrow("NEONATAL_EXECUTION_REQUIRES_FACT_RECONCILIATION");
+    expect(await db.event_eventos.get(result.eventId)).toBeDefined();
+  });
 
   it.each(["gate", "cutover", "birth", "animal", "origin", "context", "extra_target"])("refuses invalid %s without a partial fact", async reason => {
     const row = (await db.ops_sanitario_agenda_v2.toArray()).find(row => row.acao_sanitaria === "cura_umbigo")!;
@@ -110,7 +131,7 @@ describe("execução neonatal canônica", () => {
       gate: "NEONATAL_EXECUTION_REQUIRES_SYNC_V2",
       cutover: "SANITARIO_V2_CUTOVER_NOT_APPLIED",
       birth: "NEONATAL_AGENDA_BIRTH_EVIDENCE_MISSING",
-      animal: "NEONATAL_AGENDA_BIRTH_EVIDENCE_MISSING",
+      animal: "SANITARIO_V3_ANIMAL_SCOPE_INVALID",
       origin: "missing_protocol_item",
       context: "FARM_CHANGED",
       extra_target: "missing_protocol_item",
@@ -151,7 +172,7 @@ describe("execução neonatal canônica", () => {
     const expected = {
       revision: "NEONATAL_AGENDA_CHANGED",
       targets: "NEONATAL_AGENDA_ORIGIN_MISMATCH",
-      owner: "NEONATAL_EXECUTION_OWNERSHIP_CHANGED",
+      owner: "SANITARIO_V3_OWNERSHIP_CHANGED",
       gate: "SANITARIO_V2_PUSH_DISABLED",
       context: "FARM_CHANGED",
     }[reason];
@@ -189,6 +210,9 @@ describe("execução neonatal canônica", () => {
 
     await executeSanitaryAgendaV2(request(rows[0].id));
     expect(await db.event_eventos_sanitario.count()).toBe(1);
-    expect((await db.ops_sanitario_agenda_v2.toArray()).filter(row => row.status === "programada")).toHaveLength(5);
+    // V3 keeps the intention open until the authoritative participation is confirmed.
+    expect((await db.ops_sanitario_agenda_v2.toArray()).filter(row => row.status === "programada")).toHaveLength(6);
+    expect((await db.queue_ops.toArray()).find(op => op.record.command === "apply_factual_core")?.record.payload.event.payload)
+      .toMatchObject({ sanitario_v3_progressive: true });
   });
 });

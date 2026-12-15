@@ -282,6 +282,9 @@ async function getPendingFactualEventIds(
           !reconciled.has(operation.client_op_id),
       )
       .flatMap((operation) => {
+        if (operation.table === "calf_journey_v1") {
+          return [operation.record?.event?.id, operation.record?.movement?.event_id].filter((id): id is string => typeof id === "string");
+        }
         if (operation.table === "reproduction_v1" && typeof operation.record?.event?.id === "string") {
           return [operation.record.event.id];
         }
@@ -512,6 +515,18 @@ function getOperationCandidates(
     ...getPendingCommercialPurchaseRecords(operation),
     ...getPendingCommercialOperationRecords(operation),
   ];
+  if (operation.table === "calf_journey_v1") {
+    if (operation.record?.event?.animal_id) candidates.push({ table: "animais", record: { id: operation.record.event.animal_id, fazenda_id: operation.record.fazenda_id } });
+    for (const effect of operation.calf_journey_local_ops ?? []) {
+      if (effect.table !== "movement_v1") candidates.push({ table: effect.table, record: effect.record });
+    }
+    const movement = operation.record?.movement;
+    if (movement?.event_id) candidates.push(
+      { table: "eventos", record: { id: movement.event_id, fazenda_id: operation.record.fazenda_id } },
+      { table: "eventos_movimentacao", record: { evento_id: movement.event_id, fazenda_id: operation.record.fazenda_id } },
+      { table: "animais", record: { id: movement.subject_id, fazenda_id: operation.record.fazenda_id } },
+    );
+  }
   if (operation.table === "reproduction_v1") {
     if (operation.record.event && typeof operation.record.event === "object") candidates.push({ table: "eventos", record: operation.record.event });
     if (operation.record.detail && typeof operation.record.detail === "object") candidates.push({ table: "eventos_reproducao", record: operation.record.detail });

@@ -34,6 +34,7 @@ import {
   birthNeonatalAgendaOrigin,
 } from "@/lib/reproduction/neonatalAgendaExecution";
 import { deterministicUuidFromText } from "@/lib/reproduction/deterministicUuid";
+import { reproductiveCivilDate, reproductiveLocalInstant } from "@/lib/reproduction/status";
 import { LOCAL_OWNERSHIP_KEY } from "@/lib/offline/db";
 
 export type ExecuteSanitaryAgendaInputV2 = {
@@ -43,6 +44,7 @@ export type ExecuteSanitaryAgendaInputV2 = {
   animalIds?: string[];
   clientOpId: string;
   executedAt: string;
+  occurrencePrecision?: "day";
   // Explicit declaration of an already performed application; never permission to apply.
   registrationMode?: "executed_fact";
   responsibleName?: string;
@@ -181,7 +183,8 @@ function readNumber(value: unknown): number | null {
 function normalizeDateTime(value: string | undefined): string | null {
   if (!value) return null;
   const dateOnly = /^(\d{4}-\d{2}-\d{2})$/.exec(value)?.[1];
-  const candidate = dateOnly ? `${dateOnly}T12:00:00.000Z` : value;
+  const candidate = dateOnly ? reproductiveLocalInstant(dateOnly, "12:00")?.toISOString() : value;
+  if (!candidate) return null;
   const date = new Date(candidate);
   if (!Number.isFinite(date.getTime())) return null;
   const iso = date.toISOString();
@@ -333,7 +336,7 @@ function validateExecutionInput(input: ExecuteSanitaryAgendaInputV2) {
   if (input.executedAt && !executedAt) rejected.push("invalid_executed_at");
   if (input.registrationMode === "executed_fact" && executedAt) {
     const now = new Date();
-    const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+    const today = reproductiveCivilDate(now);
     const future = /^\d{4}-\d{2}-\d{2}$/.test(input.executedAt)
       ? input.executedAt > today
       : new Date(executedAt).getTime() > now.getTime();
@@ -588,6 +591,7 @@ function buildRecords(input: {
   };
   const payload = {
     schema: "sanitary_agenda_execution_v2",
+    ...(request.occurrencePrecision === "day" ? { occurrence_precision: "day", occurrence_date: request.executedAt } : {}),
     agenda_id: agenda.id,
     client_op_id: request.clientOpId,
     creates_event: true,
@@ -772,8 +776,18 @@ export async function executeSanitaryAgendaV2(
 
   const agenda = await localDb.ops_sanitario_agenda_v2.get(input.agendaId);
   const neonatal = agenda && birthNeonatalAgendaOrigin(agenda);
+  if (input.occurrencePrecision === "day") {
+    if (!neonatal || input.registrationMode !== "executed_fact" || !/^\d{4}-\d{2}-\d{2}$/.test(input.executedAt))
+      throw new Error("SANITARY_AGENDA_EXECUTION_REJECTED:invalid_day_precision");
+    const calf = await localDb.state_animais.get(neonatal.calfId);
+    if (!calf?.data_nascimento || input.executedAt < calf.data_nascimento)
+      throw new Error("SANITARY_AGENDA_EXECUTION_REJECTED:execution_before_birth");
+  }
   if (input.animalIds && neonatal)
     throw new Error("SANITARIO_V3_NEONATAL_REQUIRES_SEPARATE_ACCEPTANCE");
+  // A neonatal intention has exactly one validated target, but still uses the
+  // authoritative V3 participation protocol and its remote confirmation.
+  if (neonatal) input = { ...input, animalIds: [neonatal.calfId] };
   const progressive = Boolean(input.animalIds);
   const requestIdentity = JSON.stringify({
     fazendaId: input.fazendaId,
@@ -811,17 +825,14 @@ export async function executeSanitaryAgendaV2(
     if (ownership.status !== "OWNED")
       throw new Error("NEONATAL_EXECUTION_OWNERSHIP_CHANGED");
     neonatalOwner = ownership.currentUserId;
-    input = {
-      ...input,
-      clientOpId: deterministicUuidFromText(
-        `neonatal-primary:${input.fazendaId}:${agenda.id}`,
-      ),
-    };
     input.assertCurrentContext?.();
   }
   if (progressive && !sync) throw new Error("SANITARIO_V3_SYNC_REQUIRED");
   const existing = await findExistingExecution(localDb, input, !!neonatal);
   if (existing) {
+    if (neonatal && (existing.sanitario_v3_confirmation === "collision" || existing.sanitario_v3_confirmation === "late" ||
+        (await localDb.queue_ops.toArray()).some(op => op.sync_state === "REJECTED" && op.record?.payload?.event?.id === existing.id)))
+      throw new Error("NEONATAL_EXECUTION_REQUIRES_FACT_RECONCILIATION");
     if (progressive && existing.payload.v3_request_identity !== requestIdentity)
       throw new Error("SANITARIO_V3_IDENTITY_REUSE_DIVERGENT_PAYLOAD");
     const existingDetail = await localDb.event_eventos_sanitario.get(
@@ -864,7 +875,7 @@ export async function executeSanitaryAgendaV2(
     };
   }
 
-  if (!isValidExecutionDateTime(input.executedAt)) {
+  if (input.occurrencePrecision !== "day" && !isValidExecutionDateTime(input.executedAt)) {
     const reason = /^\d{4}-\d{2}-\d{2}$/.test(input.executedAt)
       ? "missing_execution_time"
       : "invalid_executed_at";
@@ -1097,6 +1108,7 @@ export async function executeSanitaryAgendaV2(
       doseRules,
       speciesAuthorizations,
       factualReferenceAt: basicValidation.executedAt,
+      occurrencePrecision: input.occurrencePrecision,
       withdrawalRules,
       withdrawalSources,
     });

@@ -1,3 +1,4 @@
+import { calculateWithdrawalEnd, nominalWithdrawalDate, withdrawalDayBounds } from "../../../src/lib/sanitario/execution/withdrawalTime.ts";
 type Row = Record<string, unknown>;
 
 export interface SanitaryProductEvidenceCatalog {
@@ -108,6 +109,19 @@ export function validateSanitaryProductEvidenceShape(input: {
       withdrawal.timezone !== "America/Sao_Paulo" ||
       !Array.isArray(withdrawal.results)
     ) return "SANITARIO_WITHDRAWAL_SNAPSHOT_FACTUAL_MISMATCH";
+    const eventPayload = record(input.event.payload);
+    const dayOnly = eventPayload?.occurrence_precision === "day";
+    let calculationAt: string;
+    let startsAt: string;
+    try {
+      if (typeof effectiveAt !== "string" || !Number.isFinite(Date.parse(effectiveAt))) throw new Error("invalid date");
+      if (dayOnly && (eventPayload?.occurrence_date !== nominalWithdrawalDate(effectiveAt) ||
+          withdrawal.occurrencePrecision !== "day")) throw new Error("invalid day");
+      const bounds = dayOnly ? withdrawalDayBounds(effectiveAt) : null;
+      calculationAt = bounds?.end ?? effectiveAt;
+      startsAt = bounds?.start ?? effectiveAt;
+      if (dayOnly && withdrawal.calculationReferenceAt !== calculationAt) throw new Error("invalid bound");
+    } catch { return "SANITARIO_WITHDRAWAL_SNAPSHOT_FACTUAL_MISMATCH"; }
     const seen = new Set<string>();
     for (const rawResult of withdrawal.results) {
       const result = record(rawResult);
@@ -139,6 +153,15 @@ export function validateSanitaryProductEvidenceShape(input: {
         (!record(result.period) || typeof result.endsAt !== "string")
       ) {
         return "SANITARIO_WITHDRAWAL_CALCULATION_INVALID";
+      }
+      if (result.state === "calculated") {
+        const period = record(result.period)!;
+        try {
+          if ((period.unit !== "days" && period.unit !== "hours") || typeof period.value !== "number") throw new Error("invalid period");
+          const expected = calculateWithdrawalEnd(calculationAt, period.value, period.unit);
+          if (result.startsAt !== startsAt || result.endsAt !== expected.endsAt || result.endsOn !== expected.endsOn)
+            return "SANITARIO_WITHDRAWAL_CALCULATION_INVALID";
+        } catch { return "SANITARIO_WITHDRAWAL_CALCULATION_INVALID"; }
       }
     }
   }

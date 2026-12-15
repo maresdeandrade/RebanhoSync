@@ -378,6 +378,8 @@ export function SanitaryAgendaExecutionConfirmV2({
   const [doseUnit, setDoseUnit] = useState("ml");
   const totalAnimals = selectedAnimals.length;
   const [executedAt, setExecutedAt] = useState(localDateTimeKey());
+  const [dayOnly, setDayOnly] = useState(false);
+  const neonatal = items.length === 1 && Boolean(items[0]?.neonatal);
   const [productOptions, setProductOptions] = useState<
     SanitaryExecutionProductOptionV2[]
   >([]);
@@ -468,6 +470,7 @@ export function SanitaryAgendaExecutionConfirmV2({
     );
     setDoseUnit((items[0]?.suggestedDoseUnit ?? "ml").toLowerCase());
     setExecutedAt(localDateTimeKey());
+    setDayOnly(false);
     setSelectedProductId("");
     setInventoryLotId("");
     setDosesPerAnimal(
@@ -517,16 +520,16 @@ export function SanitaryAgendaExecutionConfirmV2({
       (entry) => entry.plannedProductId,
     );
     if (
-      typeof plannedProductId === "string" &&
+      !neonatal && typeof plannedProductId === "string" &&
       productOptions.some((option) => option.id === plannedProductId)
     ) {
       setSelectedProductId(plannedProductId);
       return;
     }
-    if (productOptions.length === 1) {
+    if (!neonatal && productOptions.length === 1) {
       setSelectedProductId(productOptions[0].id);
     }
-  }, [items, open, productOptions, selectedProductId]);
+  }, [items, neonatal, open, productOptions, selectedProductId]);
 
   useEffect(() => {
     if (!selectedProductId) {
@@ -599,13 +602,14 @@ export function SanitaryAgendaExecutionConfirmV2({
                 : null;
             return {
               agendaId: entry.id,
-              animalIds: selectedAnimals
+              animalIds: entry.neonatal ? undefined : selectedAnimals
                 .filter((id) => id.startsWith(`${entry.id}:`))
                 .map((id) => id.slice(entry.id.length + 1)),
               clientOpId: deterministicUuidFromText(
                 `${batchClientOpId}:${index + 1}:${entry.id}`,
               ),
               executedAt,
+              occurrencePrecision: dayOnly ? "day" : undefined,
               registrationMode: "executed_fact" as const,
               responsibleName: responsibleName.trim() || undefined,
               notes: notes.trim() || undefined,
@@ -621,7 +625,7 @@ export function SanitaryAgendaExecutionConfirmV2({
                     unit: executionUnit,
                   }
                 : undefined,
-              application: executionApplication(dosesPerAnimal, route, executionUnit),
+              application: entry.neonatal && !selectedProduct ? undefined : executionApplication(dosesPerAnimal, route, executionUnit),
               confirmation: {
                 userConfirmedExecution: true,
                 userConfirmedStockMovement: Boolean(inventoryLotId.trim()),
@@ -768,10 +772,10 @@ export function SanitaryAgendaExecutionConfirmV2({
               aria-label="Produto e aplicação"
             >
               <label className="space-y-1 text-sm">
-                <span className="font-medium">Data e hora da execução (horário local)</span>
+                <span className="font-medium">{dayOnly ? "Data da execução" : "Data e hora da execução (horário local)"}</span>
                 <Input
-                  aria-label="Data e hora da execução (horário local)"
-                  type="datetime-local"
+                  aria-label={dayOnly ? "Data da execução" : "Data e hora da execução (horário local)"}
+                  type={dayOnly ? "date" : "datetime-local"}
                   value={executedAt}
                   disabled={Boolean(retryPayloads?.length)}
                   onChange={(event) => setExecutedAt(event.target.value)}
@@ -782,6 +786,13 @@ export function SanitaryAgendaExecutionConfirmV2({
                   </p>
                 ) : null}
               </label>
+              {neonatal && <label className="flex items-center gap-2 text-sm">
+                <Checkbox checked={dayOnly} disabled={Boolean(retryPayloads?.length)} onCheckedChange={(checked) => {
+                  setDayOnly(checked === true);
+                  setExecutedAt(checked === true ? "" : localDateTimeKey());
+                }} />
+                Sei somente a data da execução
+              </label>}
               <label className="space-y-1 text-sm">
                 <span className="font-medium">Responsável</span>
                 <Input

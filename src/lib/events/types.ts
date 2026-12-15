@@ -141,7 +141,7 @@ export interface MovimentacaoEventInput extends BaseEventInput {
 export interface NutricaoEventInput extends BaseEventInput {
   dominio: "nutricao";
   alimentoNome: string;
-  quantidadeKg: number;
+  quantidadeKg: number | null;
   insumoId?: string | null;
   insumoLoteId?: string | null;
   insumoRef?: Insumo | null;
