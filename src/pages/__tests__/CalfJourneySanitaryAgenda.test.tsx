@@ -7,7 +7,6 @@ import {
   fireEvent,
   render,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import {
@@ -105,8 +104,8 @@ it("persists one durable D7 command through the actual milestone caller, includi
     client_id: "test", client_op_id: "fixture", client_tx_id: null, client_recorded_at: recordedAt,
     server_received_at: recordedAt, created_at: recordedAt, updated_at: recordedAt,
     tipo: "pesagem_d7", dominio: "pesagem", data_prevista: "2026-04-08", payload: { milestone_key: "pesagem_d7", journey: "cria" }, deleted_at: null });
-  open("calf");
-  const button = await screen.findByRole("button", { name: "Executar etapa" });
+  await act(async () => { open("calf"); });
+  const button = await waitForEnabledButton("Executar etapa");
   const weight = document.getElementById(`journey-weight-${agendaId}`)!;
   await act(async () => {
     fireEvent.change(weight, { target: { value: "52" } });
@@ -125,8 +124,8 @@ it("persists one durable D7 command through the actual milestone caller, includi
   });
 });
 it("records D90 from the calf chart using an explicitly entered day", async () => {
-  open("calf");
-  const button = await screen.findByRole("button", { name: "Registrar pesagem d90" });
+  await act(async () => { open("calf"); });
+  const button = await waitForEnabledButton("Registrar pesagem d90");
   await act(async () => {
     fireEvent.change(screen.getAllByLabelText("Data da pesagem")[0], { target: { value: "2026-06-30" } });
     fireEvent.change(screen.getAllByLabelText("Peso (kg)")[0], { target: { value: "105" } });
@@ -135,8 +134,31 @@ it("records D90 from the calf chart using an explicitly entered day", async () =
     fireEvent.click(button);
     await vi.waitFor(async () => expect((await db.queue_ops.toArray()).some(op => op.record?.event?.payload?.milestone_key === "pesagem_d90")).toBe(true));
   });
-  expect(await screen.findByText("Primeiro registro")).toBeInTheDocument();
+  expect(await waitForRender(() => screen.queryByText("Primeiro registro"), "first recorded weight")).toBeInTheDocument();
 });
+
+async function waitForRender<T>(read: () => T | null, description: string): Promise<T> {
+  const signal = queryWaitController.signal;
+  const deadline = Date.now() + 10_000;
+  let result = read();
+  // Dexie subscriptions need separate React commits to start dependent queries.
+  while (result === null && !signal.aborted && Date.now() < deadline) {
+    pendingQueryTurn = Promise.resolve(act(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }));
+    await pendingQueryTurn;
+    result = read();
+  }
+  if (result === null) throw new Error(`Timed out waiting for ${description}`);
+  return result;
+}
+
+function waitForEnabledButton(name: string) {
+  return waitForRender(() => {
+    const button = screen.queryByRole<HTMLButtonElement>("button", { name });
+    return button && !button.disabled ? button : null;
+  }, name);
+}
 
 function open(kind: "postpartum" | "calf") {
   render(
@@ -241,12 +263,9 @@ it.each(["postpartum", "calf"] as const)(
 it.each(["postpartum", "calf"] as const)(
   "%s reports gate OFF while preserving the valid local record",
   async (kind) => {
-    open(kind);
-    const button = await screen.findByRole("button", {
-      name:
-        kind === "postpartum" ? "Registrar pós-parto" : "Salvar ficha inicial",
-    });
-    await waitFor(() => expect(button).toBeEnabled());
+    const name = kind === "postpartum" ? "Registrar pós-parto" : "Salvar ficha inicial";
+    await act(async () => { open(kind); });
+    const button = await waitForEnabledButton(name);
     await act(async () => {
       fireEvent.click(button);
       await vi.waitFor(() =>
