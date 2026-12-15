@@ -52,6 +52,12 @@ beforeEach(async () => {
   for (const table of db.tables) await table.clear();
   localStorage.clear();
   vi.clearAllMocks();
+  // jsdom does not implement the measurement API used by Recharts.
+  vi.stubGlobal("ResizeObserver", class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  });
   // Keep console output intact; act warnings must fail the test, not be hidden.
   consoleErrors = vi.spyOn(console, "error");
   vi.mocked(useAuth).mockReturnValue({
@@ -87,6 +93,7 @@ afterEach(async () => {
     .map((args) => args.join(" "))
     .filter((message) => /act\(/.test(message));
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   expect(actWarnings).toEqual([]);
 });
 it("persists one durable D7 command through the actual milestone caller, including a double click", async () => {
@@ -128,6 +135,7 @@ it("records D90 from the calf chart using an explicitly entered day", async () =
     fireEvent.click(button);
     await vi.waitFor(async () => expect((await db.queue_ops.toArray()).some(op => op.record?.event?.payload?.milestone_key === "pesagem_d90")).toBe(true));
   });
+  expect(await screen.findByText("Primeiro registro")).toBeInTheDocument();
 });
 
 function open(kind: "postpartum" | "calf") {
