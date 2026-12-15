@@ -114,6 +114,9 @@ export async function prepareMovementIntents(
     }
     const fact = draft.record as Record<string, unknown>;
     const animalId = String(fact.subject_id);
+    if (queue.some(op => op.table === "calf_journey_v1" && op.record?.fazenda_id === farm &&
+      op.record?.event?.animal_id === animalId && op.record?.event?.payload?.milestone_key === "desmame" && op.sync_state !== "REJECTED"))
+      throw new Error("CALF_JOURNEY_MOVEMENT_PENDING_RECONCILIATION");
     const animal = await db.state_animais.get(animalId);
     if (!animal || animal.fazenda_id !== farm)
       throw new Error("MOVEMENT_LOCAL_ANIMAL_UNAVAILABLE");

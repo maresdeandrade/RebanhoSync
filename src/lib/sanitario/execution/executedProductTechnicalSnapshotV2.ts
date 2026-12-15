@@ -39,6 +39,7 @@ export type BuildExecutedProductTechnicalSnapshotInputV2 = {
   doseRules: SanitarioProdutoDoseRuleLocalV2[];
   speciesAuthorizations: SanitarioProdutoEspecieAutorizacaoLocalV2[];
   factualReferenceAt?: string;
+  occurrencePrecision?: "day";
   withdrawalRules?: SanitarioProdutoCarenciaRuleLocalV2[];
   withdrawalSources?: SanitarioProdutoCarenciaFonteLocalV2[];
 };
@@ -268,6 +269,7 @@ export function buildExecutedProductTechnicalSnapshotV2(
       productId: input.executedProductId,
       productCatalogUpdatedAt: productUsable ? input.product!.updated_at : null,
       factualReferenceAt: input.factualReferenceAt,
+      occurrencePrecision: input.occurrencePrecision,
       route: input.executedRoute,
       doseBasis: input.executedDose.basis ?? "dose",
       animals: input.animals.map((animal) => ({

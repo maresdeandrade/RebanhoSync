@@ -151,6 +151,24 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       insert into public.animais(id,fazenda_id,identificacao,sexo) values ${animals.map(id=>`('${id}','${farm}','${id}','F')`).join(',')},('${foreign}','${other}','foreign','F');
       insert into public.sanitario_sync_v2_gates(fazenda_id,enabled,minimum_contract_version,maximum_contract_version,foundation_state) values('${farm}',true,3,3,'ready');`);
     if (process.env.J11_HTTP_ONLY === '1') {
+      await t.test('J13 Auth, Edge, atomic calf command and authenticated snapshot', async () => {
+        const calf=animals[3], task=randomUUID(), event=randomUUID(), tx=randomUUID(), opId=randomUUID(), detailOp=randomUUID();
+        sql(`insert into public.agenda_itens(id,fazenda_id,dominio,tipo,data_prevista,animal_id,payload) values('${task}','${farm}','pesagem','pesagem_d7','2026-05-08','${calf}','{"journey":"cria","milestone_key":"pesagem_d7"}');`);
+        const meta={fazenda_id:farm,client_id:'j13-http-device',client_tx_id:tx,client_recorded_at:'2026-12-01T12:00:00Z'};
+        const op={domain:'calf_journey_v1',command:'apply_calf_journey',contract_version:1,fazenda_id:farm,client_tx_id:tx,client_op_id:opId,agenda_id:task,
+          event:{...meta,id:event,dominio:'pesagem',animal_id:calf,source_task_id:task,client_op_id:opId,occurred_at:'2026-05-08T15:00:00Z',
+            payload:{journey:'cria',milestone_key:'pesagem_d7',occurrence_precision:'day',occurrence_date:'2026-05-08'}},
+          detail:{...meta,evento_id:event,client_op_id:detailOp,peso_kg:38,payload:{}}};
+        const envelope={client_id:'j13-http-device',fazenda_id:farm,client_tx_id:tx,ops:[op]};
+        const first=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+        assert.equal(first.status,200); assert.equal(first.data.results?.[0]?.status,'APPLIED',JSON.stringify(first.data));
+        const replay=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+        assert.equal(replay.data.results?.[0]?.canonical_result?.replayed,true,JSON.stringify(replay.data));
+        const snapshot=await api('/rest/v1/rpc/calf_journey_snapshot_v1',owner.token,'POST',{p_farm:farm,p_event:event,p_animal:calf,p_agenda:task});
+        assert.equal(snapshot.status,200); assert.equal(snapshot.data.event?.id,event); assert.equal(snapshot.data.weight?.peso_kg,38);
+        assert.equal(snapshot.data.agenda?.source_evento_id,event);
+        assert.equal((await api('/functions/v1/sync-batch',outsider.token,'POST',envelope)).status,403);
+      });
       await t.test('J11 Auth, Edge, atomic RPC, replay and authenticated reconciliation', async () => {
         const bull=randomUUID(), event=randomUUID();
         sql(`insert into public.animais(id,fazenda_id,identificacao,sexo,status,habilitado_monta) values('${bull}','${farm}','J11 bull','M','ativo',true);`);
@@ -201,11 +219,11 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
         assert.equal(retry.data.results?.[0]?.status,'APPLIED',JSON.stringify(retry.data));
         assert.equal(sql(`select payload ? '__reproduction_history_ids' from public.animais where id='${cow}'`),'f');
       });
-      await t.test('J11 Dexie queue through real HTTP and reconciliation', () => {
+      await t.test('J11/J13 Dexie queues through real HTTP and reconciliation', () => {
         runOwner.dependency(1);
         let finished = false;
         try {
-          const output=execFileSync(process.execPath,['node_modules/vitest/vitest.mjs','run','tests/codex/j11-reproduction-http.integration.test.ts','--pool=threads','--maxWorkers=1'],{
+          const output=execFileSync(process.execPath,['node_modules/vitest/vitest.mjs','run','tests/codex/j11-reproduction-http.integration.test.ts','tests/codex/j13-calf-http.integration.test.ts','--pool=threads','--maxWorkers=1'],{
             encoding:'utf8',timeout:180000,stdio:['ignore','pipe','pipe'],env:{...process.env,
               VITE_SUPABASE_URL:base,VITE_SUPABASE_PUBLISHABLE_KEY:anon,VITE_SUPABASE_FUNCTIONS_URL:base+'/functions/v1',
               J11_TEST_DB_URL:`postgresql://postgres:${password}@127.0.0.1:${new URL(port(db)).port}/postgres`,J11_TEST_DISPOSABLE:'1',

@@ -3,6 +3,7 @@ import { deterministicUuidFromText } from "./deterministicUuid";
 import type {
   AgendaItem,
   Animal,
+  Evento,
   OperationInput,
   SanitarioAgendaCreateDraftV2,
 } from "@/lib/offline/types";
@@ -112,6 +113,8 @@ export interface BuildCalfJourneyCompletionOpsInput {
     "id" | "tipo" | "dominio" | "payload" | "source_ref" | "animal_id" | "lote_id"
   >;
   occurredAt?: string;
+  occurrenceDate?: string;
+  recordedAt?: string;
   /** Reuse for the same factual command; a correction/new measurement needs a new identity. */
   eventId?: string;
   pesoKg?: number | null;
@@ -472,6 +475,8 @@ export function buildCalfJourneyCompletionOps({
   mother,
   agendaItem,
   occurredAt = new Date().toISOString(),
+  occurrenceDate,
+  recordedAt,
   eventId,
   pesoKg = null,
   destinationLoteId = null,
@@ -489,6 +494,7 @@ export function buildCalfJourneyCompletionOps({
     milestone_label: milestone.title,
     birth_event_id: birthEventId,
     mother_id: mother?.id ?? null,
+    ...(occurrenceDate ? { occurrence_precision: "day", occurrence_date: occurrenceDate } : {}),
   };
 
   const ops: OperationInput[] = [];
@@ -505,7 +511,7 @@ export function buildCalfJourneyCompletionOps({
       fazendaId,
       animalId: calf.id,
       eventId,
-      loteId: calf.lote_id ?? null,
+      loteId: occurrenceDate ? null : calf.lote_id ?? null,
       sourceTaskId: agendaItem.id,
       occurredAt,
       observacoes: `${milestone.title} da cria ${calf.identificacao}`,
@@ -527,7 +533,7 @@ export function buildCalfJourneyCompletionOps({
       occurredAt,
       observacoes: `Desmame da cria ${calf.identificacao}`,
       alimentoNome: "Desmame",
-      quantidadeKg: 1,
+      quantidadeKg: null,
       payload: {
         ...basePayload,
         procedimento: "desmame",
@@ -542,7 +548,10 @@ export function buildCalfJourneyCompletionOps({
     if (destinationLoteId && destinationLoteId !== calf.lote_id) {
       ops.push(...buildEventGesture({ dominio: "movimentacao", fazendaId, animalId: calf.id,
         eventId: movementEventId,
-        fromLoteId: calf.lote_id, toLoteId: destinationLoteId, occurredAt, sourceTaskId: agendaItem.id,
+        fromLoteId: calf.lote_id, toLoteId: destinationLoteId, occurredAt,
+        payload: { journey: "cria", milestone_key: "desmame", weaning_event_id: built.eventId,
+          ...(recordedAt ? { client_recorded_at: recordedAt } : {}),
+          ...(occurrenceDate ? { occurrence_precision: "day", occurrence_date: occurrenceDate } : {}) },
         observacoes: `Movimentação no desmame da cria ${calf.identificacao}` }).ops);
     }
     ops.push({
@@ -580,31 +589,18 @@ export function buildCalfJourneyCompletionOps({
 }
 
 export function getCalfJourneyStage(
-  animal: Pick<Animal, "data_nascimento" | "payload">,
-  agendaItems: Pick<AgendaItem, "status" | "tipo" | "payload" | "source_ref">[],
+  animal: Pick<Animal, "id" | "fazenda_id" | "data_nascimento">,
+  _agendaItems: Pick<AgendaItem, "status" | "tipo" | "payload" | "source_ref">[],
+  events: Pick<Evento, "id" | "fazenda_id" | "animal_id" | "dominio" | "deleted_at" | "payload">[] = [],
 ): CalfJourneyStage {
-  const payload = getAnimalPayloadRecord(animal.payload);
-  const weaning =
-    payload.weaning && typeof payload.weaning === "object" && !Array.isArray(payload.weaning)
-      ? (payload.weaning as Record<string, unknown>)
-      : null;
-
-  if (typeof weaning?.completed_at === "string") {
+  if (events.some(event => !event.deleted_at && event.fazenda_id === animal.fazenda_id &&
+    event.animal_id === animal.id && event.dominio === "nutricao" &&
+    event.payload?.journey === "cria" && event.payload?.milestone_key === "desmame" &&
+    event.payload?.procedimento === "desmame")) {
     return {
       key: "desmamado",
       label: "Desmamado",
       helper: "A cria concluiu a jornada inicial e saiu do aleitamento.",
-    };
-  }
-
-  const desmameConcluido = agendaItems.some((item) => {
-    return item.status === "concluido" && getCalfJourneyMilestoneKey(item) === "desmame";
-  });
-  if (desmameConcluido) {
-    return {
-      key: "desmamado",
-      label: "Desmamado",
-      helper: "Desmame registrado na agenda da cria.",
     };
   }
 

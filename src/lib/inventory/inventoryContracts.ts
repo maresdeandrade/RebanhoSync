@@ -206,7 +206,7 @@ export function evaluateInventoryLotManualMovement(input: {
 }
 
 export function evaluateNutritionalInventoryConsumptionReadiness(input: {
-  event?: Pick<Evento, "id" | "dominio" | "deleted_at"> | null;
+  event?: (Pick<Evento, "id" | "dominio" | "deleted_at"> & Partial<Pick<Evento, "payload">>) | null;
   nutricaoDetail?: Pick<EventoNutricao, "evento_id" | "quantidade_kg"> | null;
   pastoDetail?: Pick<
     EventoPastoAvaliacao,
@@ -224,6 +224,9 @@ export function evaluateNutritionalInventoryConsumptionReadiness(input: {
   }
 
   if (event.dominio === "nutricao") {
+    if (event.payload?.journey === "cria" && event.payload?.procedimento === "desmame") {
+      return blockedNutritional("blocked_no_quantity", "Desmame não representa consumo de estoque.");
+    }
     const detail = input.nutricaoDetail ?? null;
     if (detail?.evento_id !== event.id) {
       return blockedNutritional("blocked_not_confirmed_event", "Detalhe de nutricao precisa estar vinculado ao evento.");

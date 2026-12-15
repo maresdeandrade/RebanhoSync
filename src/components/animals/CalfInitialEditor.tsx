@@ -46,6 +46,8 @@ export interface CalfInitialDraft {
   nome: string;
   loteId: string | null;
   pesoKg: string;
+  weightOccurrenceDate?: string;
+  lotOccurrenceDate?: string;
   curaUmbigo: boolean;
 }
 
@@ -220,6 +222,11 @@ export function CalfInitialEditor({
               {renderInitialLotOptions(lotes)}
             </SelectContent>
           </Select>
+          {draft.loteId !== calf.lote_id && <div className="space-y-2">
+            <Label htmlFor={`initial-lot-date-${calf.id}`}>Data da atribuição de lote</Label>
+            <Input id={`initial-lot-date-${calf.id}`} type="date" min={calf.data_nascimento ?? undefined}
+              value={draft.lotOccurrenceDate ?? ""} onChange={event => onChange({ lotOccurrenceDate: event.target.value })} />
+          </div>}
         </div>
 
         <div className="space-y-2">
@@ -249,6 +256,12 @@ export function CalfInitialEditor({
             }
           />
           {renderInitialWeightHint(hasRecordedInitialWeight)}
+          {!hasRecordedInitialWeight && <div className="space-y-2">
+            <Label htmlFor={`initial-weight-date-${calf.id}`}>Data da primeira pesagem</Label>
+            <Input id={`initial-weight-date-${calf.id}`} type="date" min={calf.data_nascimento ?? undefined}
+              value={draft.weightOccurrenceDate ?? ""} onChange={(event) => onChange({ weightOccurrenceDate: event.target.value })} />
+            <p className="text-xs text-muted-foreground">Deixe em branco para registrar a ocorrência agora.</p>
+          </div>}
         </div>
 
         <div className="rounded-xl border bg-muted/20 p-4">

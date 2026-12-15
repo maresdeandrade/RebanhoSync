@@ -3,6 +3,7 @@ import { selectFactualGmdInterval } from "./gmdIntervalContract";
 import { selectLatestObservedWeight } from "./latestObservedWeight";
 import {
   selectObservedWeightEvidence,
+  civilWeightDate,
   type SelectObservedWeightEvidenceInput,
 } from "./observedWeightEvidence";
 
@@ -29,8 +30,8 @@ export function buildAnimalWeightHistory(
 ) {
   return (presentation?.observations ?? []).map((observation) => ({
     id: observation.eventId,
-    data: observation.measuredAt.slice(0, 10),
-    dataLabel: new Date(observation.measuredAt).toLocaleDateString("pt-BR"),
+    data: observation.occurrenceDate ?? civilWeightDate(observation.measuredAt),
+    dataLabel: (observation.occurrenceDate ?? civilWeightDate(observation.measuredAt)).split("-").reverse().join("/"),
     measuredAt: observation.measuredAt,
     pesoKg: observation.weightKg,
   }));

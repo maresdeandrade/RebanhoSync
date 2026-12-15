@@ -152,6 +152,13 @@ describe("inventoryContracts", () => {
     });
   });
 
+  it("não oferece o peso fictício de um desmame legado para baixa", () => {
+    expect(evaluateNutritionalInventoryConsumptionReadiness({
+      event: { id: "wean", dominio: "nutricao", deleted_at: null, payload: { journey: "cria", procedimento: "desmame" } },
+      nutricaoDetail: { evento_id: "wean", quantidade_kg: 1 },
+    }).canCreateManualMovement).toBe(false);
+  });
+
   it("exige apresentacao para suplemento de pasto informado em sacos", () => {
     expect(
       evaluateNutritionalInventoryConsumptionReadiness({

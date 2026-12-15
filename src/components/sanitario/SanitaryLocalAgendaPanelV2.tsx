@@ -162,7 +162,7 @@ function groupLocalSanitaryAgendasV2(items: SanitaryLocalAgendaListItemV2[]) {
   return Array.from(groups.values()).map((group) => ({
     ...group,
     compatible:
-      group.items.every((entry) => entry.canExecute) &&
+      group.items.every((entry) => entry.canExecute && !entry.neonatal) &&
       new Set(group.items.map(compatibilityKey)).size === 1,
   }));
 }
@@ -266,7 +266,7 @@ export function SanitaryLocalAgendaPanelV2({
     setSelectedAgendaIds((current) => {
       const next = new Set(current);
       for (const item of group.items) {
-        if (!item.canExecute) continue;
+        if (!item.canExecute || item.neonatal) continue;
         if (checked) next.add(item.id);
         else next.delete(item.id);
       }
@@ -374,7 +374,7 @@ export function SanitaryLocalAgendaPanelV2({
 
           {groups.map((group) => {
             const expanded = expandedGroups.has(group.key);
-            const executableItems = group.items.filter((item) => item.canExecute);
+            const executableItems = group.items.filter((item) => item.canExecute && !item.neonatal);
             const selectedCount = group.items.filter((item) => selectedAgendaIds.has(item.id)).length;
             const groupFullySelected =
               executableItems.length > 0 &&
@@ -433,7 +433,7 @@ export function SanitaryLocalAgendaPanelV2({
                             <Checkbox
                               aria-label={`Selecionar agenda ${item.target.label}`}
                               checked={selectedAgendaIds.has(item.id)}
-                              disabled={!item.canExecute || busyAction !== null}
+                              disabled={!item.canExecute || item.neonatal || busyAction !== null}
                               onCheckedChange={(checked) => toggleItemSelection(item, checked === true)}
                             />
                             <div>

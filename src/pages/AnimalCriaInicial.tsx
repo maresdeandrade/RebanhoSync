@@ -71,7 +71,7 @@ import {
   wasGeneratedFromBirthEvent,
 } from "@/lib/reproduction/neonatal";
 import { registerPostPartumGesture } from "@/lib/reproduction/registerPostPartum";
-import { registerCalfJourneyGesture } from "@/lib/reproduction/registerCalfJourney";
+import { registerCalfFollowupWeight, registerCalfJourneyGesture } from "@/lib/reproduction/registerCalfJourney";
 import { showError, showSuccess } from "@/utils/toast";
 import {
   buildAnimalWeightHistory,
@@ -89,6 +89,7 @@ type TimelineItem = {
 type JourneyActionDraft = {
   pesoKg: string;
   loteId: string;
+  occurrenceDate: string;
 };
 
 const KEEP_CURRENT_LOTE = "__manter_lote__";
@@ -169,6 +170,8 @@ export default function AnimalCriaInicial() {
   const [searchParams] = useSearchParams();
   const [draft, setDraft] = useState<CalfInitialDraft | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [followupDrafts, setFollowupDrafts] = useState<Record<string, { peso: string; date: string }>>({});
+  const [savingWeight, setSavingWeight] = useState<string | null>(null);
   const [processingJourneyItemIds, setProcessingJourneyItemIds] = useState<
     Set<string>
   >(new Set());
@@ -206,15 +209,17 @@ export default function AnimalCriaInicial() {
       .filter((pasto) => !pasto.deleted_at)
       .sortBy("nome");
   }, [calf?.fazenda_id]);
-  const journeyAgendaItems = useLiveQuery(async () => {
-    if (!calf?.id) return [];
-
-    return await db.state_agenda_itens
+  const journeyData = useLiveQuery(async () => {
+    if (!id) return { items: [] as AgendaItem[], events: [] };
+    const items = await db.state_agenda_itens
       .where("animal_id")
-      .equals(calf.id)
+      .equals(id)
       .filter((item) => !item.deleted_at && isCalfJourneyAgendaItem(item))
       .sortBy("data_prevista");
-  }, [calf?.id]);
+    const events = await db.event_eventos.where("animal_id").equals(id).toArray();
+    return { items, events };
+  }, [id]);
+  const journeyAgendaItems = journeyData?.items;
   const weightPresentation = useAnimalWeightPresentation(
     calf,
     calf?.fazenda_id,
@@ -321,8 +326,8 @@ export default function AnimalCriaInicial() {
       }).display.categoria
     : null;
   const journeyStage = useMemo(
-    () => (calf ? getCalfJourneyStage(calf, journeyAgendaItems ?? []) : null),
-    [calf, journeyAgendaItems],
+    () => (calf ? getCalfJourneyStage(calf, journeyAgendaItems ?? [], journeyData?.events ?? []) : null),
+    [calf, journeyAgendaItems, journeyData],
   );
   const resumoPeso = buildAnimalWeightSummary(weightPresentation);
 
@@ -342,6 +347,7 @@ export default function AnimalCriaInicial() {
         next[item.id] = {
           pesoKg: "",
           loteId: KEEP_CURRENT_LOTE,
+          occurrenceDate: "",
         };
       }
       return next;
@@ -431,6 +437,7 @@ export default function AnimalCriaInicial() {
     const itemDraft = actionDrafts[item.id] ?? {
       pesoKg: "",
       loteId: KEEP_CURRENT_LOTE,
+      occurrenceDate: "",
     };
 
     setProcessingJourneyItemIds((current) => {
@@ -444,6 +451,7 @@ export default function AnimalCriaInicial() {
         fazendaId: calf.fazenda_id,
         calfId: calf.id,
         agendaId: item.id,
+        occurrenceDate: itemDraft.occurrenceDate || undefined,
         pesoKg: parseWeightInput(
           itemDraft.pesoKg,
           farmMeasurementConfig.weight_unit,
@@ -469,6 +477,19 @@ export default function AnimalCriaInicial() {
         return next;
       });
     }
+  };
+
+  const handleFollowupWeight = async (milestone: "pesagem_d90" | "pesagem_pre_desmame") => {
+    if (!calf || savingWeight) return;
+    const draftWeight = followupDrafts[milestone] ?? { peso: "", date: "" };
+    const weight = parseWeightInput(draftWeight.peso, farmMeasurementConfig.weight_unit);
+    if (weight === null || weight <= 0 || !draftWeight.date) { showError("Informe o peso e a data da pesagem."); return; }
+    setSavingWeight(milestone);
+    try {
+      await registerCalfFollowupWeight({ fazendaId: calf.fazenda_id, calfId: calf.id, milestone, pesoKg: weight, occurrenceDate: draftWeight.date }, () => context.current);
+      showSuccess("Pesagem salva neste aparelho; a sincronização ocorrerá quando disponível.");
+    } catch (error) { showError(error instanceof Error ? error.message : "Não foi possível registrar a pesagem."); }
+    finally { setSavingWeight(null); }
   };
 
   if (!calf) {
@@ -645,6 +666,7 @@ export default function AnimalCriaInicial() {
                 const itemDraft = actionDrafts[item.id] ?? {
                   pesoKg: "",
                   loteId: KEEP_CURRENT_LOTE,
+                  occurrenceDate: "",
                 };
                 const requiresWeight = showJourneyWeight(milestoneKey, item.status);
                 const isWeaning = milestoneKey === "desmame";
@@ -678,6 +700,16 @@ export default function AnimalCriaInicial() {
                       </div>
                     </div>
 
+                    {item.status === "agendado" && (requiresWeight || isWeaning) && (
+                      <div className="space-y-2">
+                        <Label htmlFor={`journey-date-${item.id}`}>Data da ocorrência</Label>
+                        <Input id={`journey-date-${item.id}`} type="date" min={calf.data_nascimento ?? undefined}
+                          value={itemDraft.occurrenceDate} onChange={(event) => setActionDrafts((current) => ({
+                            ...current, [item.id]: { ...itemDraft, occurrenceDate: event.target.value },
+                          }))} />
+                        <p className="text-xs text-muted-foreground">Deixe em branco para registrar a ocorrência agora.</p>
+                      </div>
+                    )}
                     {requiresWeight && (
                       <div className="space-y-2">
                         <Label htmlFor={`journey-weight-${item.id}`}>
@@ -820,6 +852,21 @@ export default function AnimalCriaInicial() {
             </div>
           </CardHeader>
           <CardContent className="space-y-4">
+            {([ ["pesagem_d90", "Pesagem D90"], ["pesagem_pre_desmame", "Pesagem pré-desmame"] ] as const).map(([key, label]) => {
+              const weightDraft = followupDrafts[key] ?? { peso: "", date: "" };
+              return <div key={key} className="rounded-xl border p-3 space-y-2">
+                <p className="font-medium">{label}</p>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <label className="space-y-1 text-sm">Data da pesagem
+                    <Input type="date" min={calf.data_nascimento ?? undefined} value={weightDraft.date} onChange={event => { const date = event.target.value; setFollowupDrafts(current => ({ ...current, [key]: { ...(current[key] ?? { peso: "", date: "" }), date } })); }} />
+                  </label>
+                  <label className="space-y-1 text-sm">Peso ({getWeightUnitLabel(farmMeasurementConfig.weight_unit)})
+                    <Input type="number" min="0" step={getWeightInputStep(farmMeasurementConfig.weight_unit)} value={weightDraft.peso} onChange={event => { const peso = event.target.value; setFollowupDrafts(current => ({ ...current, [key]: { ...(current[key] ?? { peso: "", date: "" }), peso } })); }} />
+                  </label>
+                </div>
+                <Button type="button" variant="outline" disabled={Boolean(savingWeight)} onClick={() => handleFollowupWeight(key)}>Registrar {label.toLowerCase()}</Button>
+              </div>;
+            })}
             {historicoPeso && historicoPeso.length > 0 ? (
               <>
                 <div className="grid gap-3 sm:grid-cols-3">

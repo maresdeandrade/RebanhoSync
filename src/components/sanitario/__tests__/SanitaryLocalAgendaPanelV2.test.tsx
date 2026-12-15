@@ -142,6 +142,27 @@ async function putTechnicalClassLink(productId: string, classId: string, classKe
 }
 
 describe("SanitaryLocalAgendaPanelV2", () => {
+  it("confirms each neonatal intention individually with an explicit day-only occurrence", async () => {
+    const onExecute = vi.fn().mockImplementation(async (payloads) => batchResult(payloads.map((payload: { agendaId: string; clientOpId: string }) => ({
+      agendaId: payload.agendaId, clientOpId: payload.clientOpId, status: "EXECUTADO" as const, retryAvailable: false,
+    }))));
+    renderPanel(vi.fn(), vi.fn(), onExecute, [{ ...items[0], neonatal: true, animalCount: 1,
+      productRequirementKind: "none", productClassGroupId: null, protocolId: null, itemKey: null }]);
+    expect(screen.queryByRole("button", { name: "Executar grupo" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Ver agendas" }));
+    fireEvent.click(screen.getByRole("button", { name: "Executar" }));
+    await waitFor(() => expect(screen.getByText("Animal do grupo 1")).toBeInTheDocument());
+    fireEvent.click(screen.getByLabelText("Sei somente a data da execução"));
+    fireEvent.change(screen.getByLabelText("Data da execução"), { target: { value: "2026-05-02" } });
+    fireEvent.click(screen.getByLabelText("Confirmo que este manejo sanitário foi executado."));
+    expect(screen.getByLabelText("Animal do grupo 1")).toBeChecked();
+    expect(screen.getByLabelText("Data da execução")).toHaveValue("2026-05-02");
+    expect(screen.getByLabelText("Confirmo que este manejo sanitário foi executado.")).toBeChecked();
+    expect(screen.getByRole("button", { name: "Confirmar execução" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirmar execução" }));
+    await waitFor(() => expect(onExecute).toHaveBeenCalledWith([expect.objectContaining({ agendaId: "agenda-1",
+      animalIds: undefined, product: undefined, application: undefined, executedAt: "2026-05-02", occurrencePrecision: "day" })]));
+  });
   it("identifica Agenda local recusada e não oferece execução", () => {
     renderPanel(vi.fn(), vi.fn(), vi.fn(), [{ ...items[0], status: "conflito_local", canManage: false, canExecute: false }]);
     expect(screen.getByText("Conflito local — revisão necessária")).toBeInTheDocument();

@@ -21,6 +21,7 @@ export interface ObservedWeightObservation {
   weightKg: number;
   unit: "kg";
   measuredAt: string;
+  occurrenceDate?: string;
 }
 
 export type ObservedWeightConflictCode =
@@ -42,9 +43,9 @@ export interface SelectObservedWeightEvidenceInput {
     | null;
   events: readonly (Pick<
     Evento,
-    "id" | "fazenda_id" | "dominio" | "occurred_at" | "animal_id"
+    "id" | "fazenda_id" | "dominio" | "occurred_at"
   > &
-    Partial<Pick<Evento, "deleted_at">>)[];
+    Partial<Pick<Evento, "animal_id" | "deleted_at" | "payload">>)[];
   weightDetails: readonly (Pick<
     EventoPesagem,
     "evento_id" | "fazenda_id" | "peso_kg"
@@ -68,7 +69,8 @@ export type ObservedWeightEvidenceResult =
       limitations: ObservedWeightLimitation[];
     };
 
-type EligibleEvent = { event: Evento; timestamp: number };
+type EligibleEvent = { event: SelectObservedWeightEvidenceInput["events"][number]; timestamp: number };
+type EligibleWeightDetail = SelectObservedWeightEvidenceInput["weightDetails"][number];
 
 const BASE_LIMITATIONS: readonly ObservedWeightLimitation[] = [
   {
@@ -136,7 +138,14 @@ function collectEligibleEvents(
       invalidDateEventIds.push(event.id);
       return [];
     }
-    if (timestamp > referenceTimestamp) {
+    const dateOnly = event.payload?.occurrence_precision === "day";
+    const occurrenceDate = event.payload?.occurrence_date;
+    if (dateOnly && (typeof occurrenceDate !== "string" || occurrenceDate !== civilWeightDate(event.occurred_at))) {
+      invalidDateEventIds.push(event.id);
+      return [];
+    }
+    const referenceDay = /^\d{4}-\d{2}-\d{2}$/.test(input.referenceDate) ? input.referenceDate : civilWeightDate(input.referenceDate);
+    if (dateOnly ? occurrenceDate > referenceDay : timestamp > referenceTimestamp) {
       futureEventIds.push(event.id);
       return [];
     }
@@ -154,14 +163,14 @@ function collectWeightDetails(
   input: SelectObservedWeightEvidenceInput,
   eligibleEvents: readonly EligibleEvent[],
 ): {
-  detailsByEvent: Map<string, EventoPesagem[]>;
+  detailsByEvent: Map<string, EligibleWeightDetail[]>;
   invalidWeightEventIds: string[];
 } {
   const eligibleEventIds = new Set(
     eligibleEvents.map(({ event }) => event.id),
   );
   const invalidWeightEventIds: string[] = [];
-  const detailsByEvent = new Map<string, EventoPesagem[]>();
+  const detailsByEvent = new Map<string, EligibleWeightDetail[]>();
   for (const detail of input.weightDetails) {
     if (
       detail.fazenda_id !== input.fazendaId ||
@@ -185,7 +194,7 @@ function collectWeightDetails(
 function buildEventEvidence(
   input: SelectObservedWeightEvidenceInput,
   eligibleEvents: readonly EligibleEvent[],
-  detailsByEvent: ReadonlyMap<string, readonly EventoPesagem[]>,
+  detailsByEvent: ReadonlyMap<string, readonly EligibleWeightDetail[]>,
 ): {
   observations: ObservedWeightObservation[];
   conflicts: ObservedWeightConflict[];
@@ -213,6 +222,8 @@ function buildEventEvidence(
       weightKg: detail.peso_kg,
       unit: "kg",
       measuredAt: event.occurred_at,
+      ...(event.payload?.occurrence_precision === "day" && typeof event.payload.occurrence_date === "string"
+        ? { occurrenceDate: event.payload.occurrence_date } : {}),
     });
   }
   return { observations: Array.from(observationsByEvent.values()), conflicts };
@@ -229,13 +240,26 @@ function timestampConflicts(
       observation,
     ]);
   }
-  return Array.from(byTimestamp.values())
+  const exactConflicts = Array.from(byTimestamp.values())
     .filter((entries) => entries.length > 1)
     .map((entries) => ({
       code: "MEASUREMENT_TIMESTAMP_CONFLICT" as const,
       measuredAt: entries[0].measuredAt,
       eventIds: unique(entries.map((entry) => entry.eventId)),
     }));
+  const byDay = new Map<string, ObservedWeightObservation[]>();
+  for (const observation of observations) {
+    const day = observation.occurrenceDate ?? civilWeightDate(observation.measuredAt);
+    byDay.set(day, [...(byDay.get(day) ?? []), observation]);
+  }
+  const ambiguousDays = Array.from(byDay.values()).filter(entries => entries.length > 1 && entries.some(entry => entry.occurrenceDate))
+    .map(entries => ({ code: "MEASUREMENT_TIMESTAMP_CONFLICT" as const, measuredAt: null,
+      eventIds: unique(entries.map(entry => entry.eventId)) }));
+  return [...exactConflicts, ...ambiguousDays];
+}
+
+export function civilWeightDate(instant: string): string {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Sao_Paulo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(instant));
 }
 
 export function selectObservedWeightEvidence(

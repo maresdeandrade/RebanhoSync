@@ -11,6 +11,7 @@ export function hasPendingBirthForOperations(ops: readonly Operation[], queued: 
     return ops.some(op => op.client_tx_id !== birth.client_tx_id && op.record?.fazenda_id === farm &&
       ((op.table === "animais" && calves.has(op.record.id)) || calves.has(op.record.animal_id) ||
         (op.table === "movement_v1" && op.record.subject_type === "animal" && calves.has(op.record.subject_id)) ||
+        (op.table === "calf_journey_v1" && calves.has(op.record.event?.animal_id)) ||
         (op.table === "reproduction_v1" && calves.has(op.record.event?.animal_id)) ||
         (op.table === "sanitario_v2" && (calves.has(op.record.payload?.event?.animal_id) ||
           (Array.isArray(op.record.payload?.event_animals) && op.record.payload.event_animals.some((item: { animal_id?: unknown }) => calves.has(item.animal_id))) ||

@@ -1,6 +1,7 @@
 import { db, LOCAL_OWNERSHIP_KEY } from "@/lib/offline/db";
 import { getCurrentLocalReadOwnership } from "@/lib/offline/localReadBoundary";
 import { createGesture } from "@/lib/offline/ops";
+import { buildCalfInitialWeightCommandOperation } from "@/lib/offline/calfJourneyCommand";
 import { getLocalStoreName } from "@/lib/offline/tableMap";
 import { SANITARIO_V2_CONTRACT_VERSION, buildCreateAgendaOperation, validateSanitarioV2Enqueue, writeSanitarioV2Queue } from "@/lib/offline/sanitarioV2Cutover";
 import type {
@@ -10,7 +11,7 @@ import type {
 } from "@/lib/offline/types";
 import { readSanitaryPlanningSyncContextV2 } from "@/lib/sanitario/agenda/sanitaryPlanningSyncV2";
 import { deterministicUuidFromText } from "./deterministicUuid";
-import { getBirthEventId } from "./neonatal";
+import { getAnimalPayloadRecord, getBirthEventId, getNeonatalSetup } from "./neonatal";
 import { buildPostPartumOps, type BuildPostPartumOpsInput } from "./postPartum";
 
 export type PostPartumContext = {
@@ -52,6 +53,50 @@ function queuedAgenda(op: Operation) {
 async function assertPostPartumLocalOwner(userId: string | null) {
   if ((await db.local_ownership.get(LOCAL_OWNERSHIP_KEY))?.owner_user_id !== userId)
     throw new Error("POSTPARTUM_CONTEXT_CHANGED");
+}
+
+/** Each first weight gets its own factual command, inside the existing outer Dexie transaction. */
+async function bundleInitialWeights(farm: string, txId: string) {
+  const operations = await db.queue_ops.where("client_tx_id").equals(txId).sortBy("op_order");
+  const events = operations.filter(op => op.table === "eventos" && op.action === "INSERT" &&
+    op.record?.dominio === "pesagem" && op.record?.payload?.fase === "neonatal");
+  for (const event of events) {
+    const details = operations.filter(op => op.table === "eventos_pesagem" && op.action === "INSERT" && op.record?.evento_id === event.record.id);
+    if (details.length !== 1) throw new Error("CALF_INITIAL_WEIGHT_EFFECT_SET_INVALID");
+    const detail = details[0], command = buildCalfInitialWeightCommandOperation([event, detail], farm);
+    const calf = await db.state_animais.get(String(event.record.animal_id));
+    if (!calf || calf.fazenda_id !== farm || calf.deleted_at || getBirthEventId(calf.payload) !== event.record.payload.birth_event_id)
+      throw new Error("CALF_INITIAL_WEIGHT_SCOPE_INVALID");
+    const setup = getNeonatalSetup(calf.payload) ?? {};
+    if (setup.initial_weight_kg != null || setup.initial_weight_recorded_at) throw new Error("CALF_INITIAL_WEIGHT_ALREADY_RECORDED");
+    const updated = { ...calf, payload: { ...getAnimalPayloadRecord(calf.payload), neonatal_setup: { ...setup,
+      initial_weight_kg: detail.record.peso_kg, initial_weight_recorded_at: event.record.client_recorded_at,
+      initial_weight_event_id: event.record.id } } };
+    await db.state_animais.put(updated);
+    const localEvent = await db.event_eventos.get(String(event.record.id));
+    const localDetail = await db.event_eventos_pesagem.get(String(event.record.id));
+    if (!localEvent || !localDetail) throw new Error("CALF_INITIAL_WEIGHT_EFFECT_MISSING");
+    command.op_order = event.op_order;
+    command.calf_journey_local_snapshot = { event: localEvent, detail: localDetail, animal: updated,
+      agenda: null, movement_event: null, movement_detail: null };
+    await db.queue_ops.bulkDelete([event.client_op_id, detail.client_op_id]);
+    await db.queue_ops.add(command);
+  }
+}
+
+async function restoreLocalInitialWeights(calves: Awaited<ReturnType<typeof readPostPartumAnimals>>["calves"]) {
+  for (const before of calves) {
+    if (!before) continue;
+    const setup = getNeonatalSetup(before.payload);
+    if (!setup || (setup.initial_weight_kg == null && !setup.initial_weight_recorded_at && !setup.initial_weight_event_id)) continue;
+    const current = await db.state_animais.get(before.id);
+    if (!current || current.fazenda_id !== before.fazenda_id) throw new Error("CALF_INITIAL_WEIGHT_SCOPE_INVALID");
+    const currentSetup = getNeonatalSetup(current.payload) ?? {};
+    await db.state_animais.put({ ...current, payload: { ...getAnimalPayloadRecord(current.payload), neonatal_setup: { ...currentSetup,
+      ...(setup.initial_weight_kg !== undefined ? { initial_weight_kg: setup.initial_weight_kg } : {}),
+      ...(setup.initial_weight_recorded_at !== undefined ? { initial_weight_recorded_at: setup.initial_weight_recorded_at } : {}),
+      ...(setup.initial_weight_event_id !== undefined ? { initial_weight_event_id: setup.initial_weight_event_id } : {}) } } });
+  }
 }
 
 async function readPostPartumAnimals(input: BuildPostPartumOpsInput) {
@@ -155,6 +200,8 @@ export async function registerPostPartumGesture(
           draft.nome,
           draft.loteId,
           draft.pesoKg,
+          draft.weightOccurrenceDate ?? null,
+          draft.lotOccurrenceDate ?? null,
           draft.curaUmbigo,
         ]),
     ]),
@@ -247,6 +294,7 @@ export async function registerPostPartumGesture(
     const built = buildPostPartumOps({
       ...input,
       occurredAt,
+      deferInitialWeightProjection: true,
       mother,
       calves: calves.filter((calf) => !!calf),
       existingAgendaItems: legacy,
@@ -295,6 +343,8 @@ export async function registerPostPartumGesture(
       sanitarioAgendaV2: permittedDrafts,
       enqueueSanitarioAgendaV2: permittedDrafts.length > 0,
     });
+    await restoreLocalInitialWeights(calves);
+    await bundleInitialWeights(input.fazendaId, txId);
     assertContext(context, readContext(), input.fazendaId);
     assertPostPartumPlanningContext(permittedDrafts, sync);
     return {

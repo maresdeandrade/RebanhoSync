@@ -62,7 +62,7 @@ function snapshot(overrides: Record<string, unknown> = {}) {
 }
 
 const shapeInput = (produtoSnapshot: Record<string, unknown>) => ({
-  event: { id: ids.event, natureza: "primary_execution" },
+  event: { id: ids.event, natureza: "primary_execution", occurred_at: "2026-08-04T12:00:00.000Z" },
   detail: {
     produto_sanitario_v2_id: ids.product,
     produto_nome_snapshot: "Vacina",
@@ -225,6 +225,17 @@ describe("sanitary product evidence", () => {
     };
     const value = snapshot({ withdrawalSnapshot });
     expect(validateSanitaryProductEvidenceShape(shapeInput(value))).toBeNull();
+    expect(validateSanitaryProductEvidenceShape(shapeInput(snapshot({ withdrawalSnapshot: { ...withdrawalSnapshot,
+      results: [{ ...withdrawalSnapshot.results[0], endsAt: "2026-08-05T00:00:00.000Z" }] } }))))
+      .toBe("SANITARIO_WITHDRAWAL_CALCULATION_INVALID");
+    const daySnapshot = { ...withdrawalSnapshot, occurrencePrecision: "day", calculationReferenceAt: "2026-08-05T02:59:59.999Z",
+      results: [{ ...withdrawalSnapshot.results[0], startsAt: "2026-08-04T03:00:00.000Z" }] };
+    const dayInput = shapeInput(snapshot({ withdrawalSnapshot: daySnapshot }));
+    dayInput.event = { ...dayInput.event, payload: { occurrence_precision: "day", occurrence_date: "2026-08-04" } } as typeof dayInput.event;
+    expect(validateSanitaryProductEvidenceShape(dayInput)).toBeNull();
+    expect(validateSanitaryProductEvidenceShape({ ...dayInput, detail: { ...dayInput.detail,
+      produto_snapshot: snapshot({ withdrawalSnapshot: { ...daySnapshot, calculationReferenceAt: withdrawalSnapshot.factualReferenceAt } }) } }))
+      .toBe("SANITARIO_WITHDRAWAL_SNAPSHOT_FACTUAL_MISMATCH");
     expect(validateSanitaryProductEvidenceCatalog(value, ids.farm, catalog()))
       .toBeNull();
     expect(validateSanitaryProductEvidenceCatalog(value, ids.farm, {

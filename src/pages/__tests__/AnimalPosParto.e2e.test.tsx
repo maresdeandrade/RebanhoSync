@@ -413,7 +413,7 @@ describe("Fluxo E2E de parto -> pos-parto -> cria", () => {
     const execution = {
       fazendaId: FARM_ID,
       agendaId: d0.id,
-      clientOpId: `central-e2e:${d0.id}`,
+      clientOpId: crypto.randomUUID(),
       executedAt: NOW,
       registrationMode: "executed_fact" as const,
       confirmation: { userConfirmedExecution: true as const },

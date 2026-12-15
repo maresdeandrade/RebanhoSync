@@ -631,6 +631,10 @@ export interface CategoriaZootecnica {
 }
 
 export interface Operation {
+  /** Original optimistic effects retained for safe reconciliation of a calf command. */
+  calf_journey_local_ops?: readonly Pick<Operation, "table" | "record" | "command_digest" | "expected_revision">[];
+  calf_journey_local_snapshot?: Record<string, unknown>;
+  calf_journey_result?: SyncOperationResult;
   /** Original canonical receipt, installed atomically with a reconciliation obligation. */
   sanitary_receipt?: SyncOperationResult;
   client_op_id: string;

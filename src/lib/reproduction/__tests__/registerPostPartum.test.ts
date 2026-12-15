@@ -82,6 +82,23 @@ const input = {
   ],
   occurredAt: now,
 };
+describe("retrospective initial weighing", () => {
+  it("records a supplied civil day separately from the registration time without inventing a historical lot", async () => {
+    const { buildPostPartumOps } = await import("../postPartum");
+    const result = buildPostPartumOps({ ...input, occurredAt: "2026-05-10T18:00:00.000Z",
+      drafts: [{ ...input.drafts[0], loteId: "lot", weightOccurrenceDate: "2026-04-02" }] });
+    const event = result.ops.find(op => op.table === "eventos")!.record;
+    expect(event).toMatchObject({ occurred_at: "2026-04-02T15:00:00.000Z", lote_id: null,
+      payload: { occurrence_precision: "day", occurrence_date: "2026-04-02" } });
+  });
+  it("rejects an initial weighing before birth or after registration", async () => {
+    const { buildPostPartumOps } = await import("../postPartum");
+    for (const date of ["2026-03-31", "2026-05-11", "2026-02-30"]) {
+      expect(() => buildPostPartumOps({ ...input, occurredAt: "2026-05-10T18:00:00.000Z",
+        drafts: [{ ...input.drafts[0], weightOccurrenceDate: date }] })).toThrow();
+    }
+  });
+});
 let context: PostPartumContext;
 const readContext = () => context;
 const hookCleanups: (() => void)[] = [];
@@ -137,6 +154,25 @@ afterEach(() => {
 });
 
 describe("registro prospectivo pós-parto", () => {
+  it("persists and queues the retrospective first weight with its factual day and independent recording time", async () => {
+    const result = await registerPostPartumGesture({ ...input, occurredAt: "2026-05-10T18:00:00.000Z",
+      drafts: [{ ...input.drafts[0], weightOccurrenceDate: "2026-04-02" }] }, readContext);
+    const command = (await db.queue_ops.where("client_tx_id").equals(result.txId).toArray()).find(op => op.table === "calf_journey_v1")!;
+    const event = await db.event_eventos.get(command.record.event.id);
+    expect(event).toMatchObject({ occurred_at: "2026-04-02T15:00:00.000Z", lote_id: null,
+      payload: { occurrence_precision: "day", occurrence_date: "2026-04-02" } });
+    expect(event?.client_recorded_at).not.toBe(event?.occurred_at);
+  });
+  it("queues the first weight as one atomic fact while retaining the independent chart update", async () => {
+    const result = await registerPostPartumGesture(input, readContext);
+    const ops = await db.queue_ops.where("client_tx_id").equals(result.txId).toArray();
+    const command = ops.find(op => op.table === "calf_journey_v1");
+    expect(command?.record).toMatchObject({ command: "apply_calf_initial_weight", event: { animal_id: calfId, payload: { fase: "neonatal", birth_event_id: birthId } }, detail: { peso_kg: 32 } });
+    expect(ops.some(op => op.table === "eventos_pesagem")).toBe(false);
+    const chart = ops.find(op => op.table === "animais" && op.record.id === calfId);
+    expect(chart?.record.payload.neonatal_setup).not.toHaveProperty("initial_weight_kg");
+    expect((await db.state_animais.get(calfId))?.payload.neonatal_setup).toMatchObject({ initial_weight_kg: 32, initial_weight_event_id: command?.record.event.id });
+  });
   it.each(["persisted", "queued"])("does not create another cycle over a %s historical cure fact", async mode => {
     await enable();
     const event = { id: "historical-cure", fazenda_id: farm, dominio: "sanitario", animal_id: calfId, occurred_at: now, payload: { procedimento: "cura_umbigo", birth_event_id: birthId }, deleted_at: null };
@@ -516,9 +552,11 @@ describe("registro prospectivo pós-parto", () => {
     expect(second.replayed).toBe(false);
     expect(second.weighedCount).toBe(0);
     expect(await db.event_eventos_pesagem.toArray()).toEqual(original);
+    const reopenedChart = (await db.queue_ops.where("client_tx_id").equals(second.txId).toArray()).find(op => op.table === "animais");
+    expect(reopenedChart?.record.payload.neonatal_setup).not.toHaveProperty("initial_weight_kg");
     expect((await db.state_animais.get(calfId))?.payload.neonatal_setup).toMatchObject({
       initial_weight_kg: 32,
-      initial_weight_recorded_at: now,
+      initial_weight_recorded_at: original[0].client_recorded_at,
     });
     const queued = await db.queue_ops.toArray();
     const replay = await registerPostPartumGesture(secondSubmission, readContext);
@@ -529,6 +567,7 @@ describe("registro prospectivo pós-parto", () => {
 
   it("rejects silent correction of a previously measured neonatal weight", async () => {
     await registerPostPartumGesture(input, readContext);
+    const original = await db.event_eventos_pesagem.toArray();
     const queued = await db.queue_ops.toArray();
     await expect(registerPostPartumGesture({
       ...input,
@@ -539,12 +578,13 @@ describe("registro prospectivo pós-parto", () => {
     expect(await db.queue_ops.toArray()).toEqual(queued);
     expect((await db.state_animais.get(calfId))?.payload.neonatal_setup).toMatchObject({
       initial_weight_kg: 32,
-      initial_weight_recorded_at: now,
+      initial_weight_recorded_at: original[0].client_recorded_at,
     });
   });
 
   it("preserves the first weight when reopening under rounded arroba units", async () => {
     await registerPostPartumGesture(input, readContext);
+    const original = await db.event_eventos_pesagem.toArray();
     const result = await registerPostPartumGesture({
       ...input,
       weightUnit: "arroba",
@@ -555,7 +595,7 @@ describe("registro prospectivo pós-parto", () => {
     expect(await db.event_eventos_pesagem.count()).toBe(1);
     expect((await db.state_animais.get(calfId))?.payload.neonatal_setup).toMatchObject({
       initial_weight_kg: 32,
-      initial_weight_recorded_at: now,
+      initial_weight_recorded_at: original[0].client_recorded_at,
     });
   });
 

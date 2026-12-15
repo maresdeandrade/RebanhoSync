@@ -8,6 +8,7 @@ export interface NeonatalSetup {
   initial_lote_id?: string | null;
   initial_weight_kg?: number | null;
   initial_weight_recorded_at?: string | null;
+  initial_weight_event_id?: string | null;
   umbigo_curado_at?: string | null;
 }
 

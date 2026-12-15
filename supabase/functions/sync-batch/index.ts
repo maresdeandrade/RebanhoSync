@@ -1,6 +1,7 @@
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { executeLotPastureV1, isLotPastureV1Operation } from "./lot-pasture-v1.ts";
 import { executeReproductionCommandV1, isReproductionCommandV1 } from "./reproduction-command-v1.ts";
+import { executeCalfJourneyV1, isCalfJourneyV1 } from "./calf-journey-v1.ts";
 import { executeProtocolAdoptionV1, isProtocolAdoptionV1 } from "./protocol-adoption-v1.ts";
 import {
   buildInternalErrorResult,
@@ -385,6 +386,10 @@ Deno.serve(async (req: Request) => {
 
     for (const rawOp of ops) {
       try {
+        if (isCalfJourneyV1(rawOp)) {
+          results.push(await executeCalfJourneyV1(supabase, rawOp, { fazendaId: fazenda_id, clientTxId: client_tx_id }));
+          continue;
+        }
         if (isProtocolAdoptionV1(rawOp)) {
           results.push(await executeProtocolAdoptionV1(supabase, rawOp, { fazendaId: fazenda_id, clientTxId: client_tx_id }));
           continue;

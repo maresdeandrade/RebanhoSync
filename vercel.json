@@ -5,7 +5,8 @@
       "codex/j10-movimentacao": false,
       "codex/grupo-b-consolidacao": false,
       "codex/j11-reproducao": false,
-      "codex/j12-parto": false
+      "codex/j12-parto": false,
+      "codex/j13-desenvolvimento": false
     }
   },
   "headers": [

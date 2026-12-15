@@ -12,6 +12,8 @@ import {
   backlogByFarm,
 } from "./syncDiagnostics";
 import { isMovementOperation } from "./movement";
+import { isCalfJourneyCommandOperation } from "./calfJourneyCommand";
+import { recordCalfJourneyResults, reconcileCalfJourneyForFarm } from "./calfJourneyReconciliation";
 import { isLotPastureOperation } from "./lotPastureMovement";
 import { assessReproductionPredecessors, hasPendingBirthForOperations, isReproductionCommandOperation, selectReproductionReadyOps } from "./reproductionCommand";
 import { recordReproductionResults, reconcileReproductionForFarm } from "./reproductionReconciliation";
@@ -712,6 +714,9 @@ async function executeReconciliationForScope(
       return;
     case "reproduction-v1":
       await reconcileReproductionForFarm(fazendaId);
+      return;
+    case "calf-journey-v1":
+      await reconcileCalfJourneyForFarm(fazendaId);
       return;
     case "lot-pasture-current":
       await pullDataForFarm(fazendaId, ["lotes", "pasto_ocupacoes", "eventos", "eventos_movimentacao"], {
@@ -2046,6 +2051,16 @@ export function mapOperationForSync(
   op: Operation,
   fazendaId: string,
 ): Record<string, unknown> {
+  if (isCalfJourneyCommandOperation(op)) {
+    const initial = op.record.command === "apply_calf_initial_weight";
+    if (op.record.fazenda_id !== fazendaId || op.record.client_op_id !== op.client_op_id || op.record.client_tx_id !== op.client_tx_id ||
+        op.record.event?.fazenda_id !== fazendaId || op.record.detail?.fazenda_id !== fazendaId ||
+        op.record.event?.client_tx_id !== op.client_tx_id || op.record.detail?.client_tx_id !== op.client_tx_id ||
+        op.record.event?.client_op_id !== op.client_op_id || op.record.event?.id !== op.record.detail?.evento_id ||
+        (initial ? op.record.agenda_id !== undefined || op.record.event?.source_task_id != null : op.record.event?.source_task_id !== op.record.agenda_id))
+      throw new Error("CALF_JOURNEY_QUEUED_IDENTITY_MISMATCH");
+    return { ...op.record };
+  }
   if (isProtocolAdoptionOperation(op)) {
     if (op.table !== "fazenda_sanidade_config" || op.action !== "UPDATE" ||
       op.record.fazenda_id !== fazendaId || op.record.client_op_id !== op.client_op_id ||
@@ -2452,6 +2467,56 @@ export async function processGesture(gesture: Gesture) {
       });
       return;
     }
+    // Older clients queued the individual writes of a calf gesture separately.
+    // Their remote outcome may already be partial; never replay or roll them back
+    // as if they were a new atomic command.
+    const calfMilestones = new Set(["pesagem_d7", "pesagem_d30", "desmame"]);
+    const isCalfEvent = (record: unknown) => {
+      if (!isRecord(record) || !isRecord(record.payload)) return false;
+      return (record.payload.fase === "neonatal" && record.dominio === "pesagem") ||
+        (record.payload.journey === "cria" && typeof record.payload.milestone_key === "string" && calfMilestones.has(record.payload.milestone_key));
+    };
+    let hasLegacyCalf = false;
+    for (const op of queuedOps) {
+      if (isCalfJourneyCommandOperation(op) || op.sync_state === "REJECTED") continue;
+      if (op.table === "eventos" && isCalfEvent(op.record)) hasLegacyCalf = true;
+      if ((op.table === "eventos_pesagem" || op.table === "eventos_nutricao") && op.record?.evento_id) {
+        const event = await db.event_eventos.get(op.record.evento_id);
+        if (isCalfEvent(event)) hasLegacyCalf = true;
+      }
+      if (op.table === "agenda_itens" && op.record?.status === "concluido") {
+        const item = await db.state_agenda_itens.get(op.record.id);
+        const milestone = item?.payload?.milestone_key ?? item?.source_ref?.milestone_key ?? item?.tipo;
+        if (typeof milestone === "string" && calfMilestones.has(milestone)) hasLegacyCalf = true;
+      }
+      if (op.table === "animais" && op.action === "UPDATE") {
+        const current = op.record?.payload;
+        const previous = op.before_snapshot?.payload;
+        for (const field of ["initial_weight_kg", "initial_weight_event_id", "initial_weight_recorded_at"]) {
+          if (current?.neonatal_setup?.[field] !== undefined &&
+              current.neonatal_setup[field] !== previous?.neonatal_setup?.[field]) hasLegacyCalf = true;
+        }
+        if (current?.weaning?.event_id && current.weaning.event_id !== previous?.weaning?.event_id) hasLegacyCalf = true;
+      }
+    }
+    if (hasLegacyCalf) {
+      await db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+        for (const op of queuedOps) if (op.sync_state !== "REJECTED" && op.sync_state !== "RECONCILE")
+          await db.queue_ops.update(op.client_op_id, { sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "CALF_JOURNEY_LEGACY_REVIEW_REQUIRED" });
+        await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "CALF_JOURNEY_LEGACY_REVIEW_REQUIRED" });
+      });
+      return;
+    }
+    if (queuedOps.some(op => isCalfJourneyCommandOperation(op) && op.sync_state === "RECONCILE")) {
+      await drainReconciliationObligations(gesture.fazenda_id);
+      const remaining = await db.queue_ops.where("client_tx_id").equals(gesture.client_tx_id).toArray();
+      const current = await db.queue_gestures.get(gesture.client_tx_id);
+      if (current?.status === "SYNCING") await db.queue_gestures.update(gesture.client_tx_id, {
+        status: "PENDING", last_error: remaining.some(op => isCalfJourneyCommandOperation(op) && op.sync_state === "RECONCILE")
+          ? "CALF_JOURNEY_RECONCILIATION_PENDING" : undefined,
+      });
+      return;
+    }
     const readyOps = selectReproductionReadyOps(queuedOps, queuedOps.filter(
       (op) => op.sync_state !== "REJECTED" && isOperationReadyForSync(op),
     ));
@@ -2466,7 +2531,8 @@ export async function processGesture(gesture: Gesture) {
       const hasBlockedDependency = queuedOps.some(
         (op) => op.sync_state === "BLOCKED_DEPENDENCY",
       );
-      if (queuedOps.some(op => isMovementOperation(op) || isLotPastureOperation(op) || isReproductionCommandOperation(op))) {
+      if (queuedOps.some(op => op.sync_state !== "REJECTED" &&
+        (isMovementOperation(op) || isLotPastureOperation(op) || isReproductionCommandOperation(op) || isCalfJourneyCommandOperation(op)))) {
         await db.queue_gestures.update(gesture.client_tx_id, {
           status: "PENDING",
           completed_at: undefined,
@@ -2528,6 +2594,20 @@ export async function processGesture(gesture: Gesture) {
     }
 
     let ops = sortOpsForSync(readyOps);
+    const calfCommands = ops.filter(isCalfJourneyCommandOperation);
+    if (calfCommands.length) {
+      const companions = queuedOps.filter(op => !isCalfJourneyCommandOperation(op));
+      const ordinaryCompanions = companions.filter(op => !isMovementOperation(op));
+      if (ordinaryCompanions.length) {
+        const readyCompanions = ops.filter(op => !isCalfJourneyCommandOperation(op) && !isMovementOperation(op));
+        if (!readyCompanions.length) {
+          await db.queue_gestures.update(gesture.client_tx_id, { status: ordinaryCompanions.some(op => op.sync_state === "REJECTED") ? "REJECTED" : "PENDING",
+            last_error: "CALF_JOURNEY_COMPANION_RECONCILIATION_PENDING" });
+          return;
+        }
+        ops = readyCompanions;
+      } else ops = [calfCommands[0]];
+    }
     if (hasPendingBirthForOperations(ops, await db.queue_ops.toArray(), gesture.fazenda_id)) {
       await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "REPRODUCTION_BIRTH_PREDECESSOR_PENDING" });
       return;
@@ -2676,6 +2756,13 @@ export async function processGesture(gesture: Gesture) {
             result_received_at: new Date().toISOString(),
           },
         );
+      }
+      const calfJourneyOps = ops.filter(isCalfJourneyCommandOperation);
+      if (calfJourneyOps.length) {
+        if (ops.length !== calfJourneyOps.length) throw new Error("CALF_JOURNEY_MIXED_GESTURE_INVALID");
+        await recordCalfJourneyResults(gesture, calfJourneyOps, result.results);
+        await drainReconciliationObligations(gesture.fazenda_id);
+        return;
       }
       const reproductionOps = ops.filter(isReproductionCommandOperation);
       if (reproductionOps.length) {
