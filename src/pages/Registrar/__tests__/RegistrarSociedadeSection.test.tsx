@@ -130,6 +130,24 @@ describe("entrada factual pelo formulário de Sociedade", () => {
     expect((await db.queue_ops.toArray()).map((op) => op.table)).toEqual(["sociedade_animais"]);
   });
 
+  it.each([true, false])("registra intenção explícita de retirada física=%s", async (physicalRemoval) => {
+    const user = userEvent.setup();
+    const animalId = "30000000-0000-4000-8000-000000000002";
+    const linkId = "40000000-0000-4000-8000-000000000002";
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    await db.state_animais.add({ id: animalId, fazenda_id: farm, identificacao: "RETIRADA", status: "ativo", revision: 1 } as Animal);
+    await db.state_sociedade_animais.add({ id: linkId, fazenda_id: farm, sociedade_id: "sociedade", animal_id: animalId, status: "ativo", deleted_at: null } as never);
+    render(<RegistrarSociedadeSection selectedAnimalIds={[animalId]} contrapartes={[]} fazendaId={farm} />);
+    await user.click(screen.getByRole("button", { name: /Retirar de Sociedade/ }));
+    await screen.findByText(/Retirada operacional para 1/);
+    if (physicalRemoval) await user.click(screen.getByRole("button", { name: /Sim, saída física/ }));
+    await user.click(screen.getByRole("button", { name: /Confirmar e Executar Retiradas/ }));
+    await waitFor(() => expect(window.alert).toHaveBeenCalledWith("Retirada de sociedade concluída para 1 animais!"));
+    const queued = await db.queue_ops.toArray();
+    expect(queued.find((op) => op.table === "sociedade_animais")?.record.payload).toMatchObject({ physicalRemoval });
+    expect(queued.find((op) => op.table === "animais")?.record.status).toBe(physicalRemoval ? "retirado" : undefined);
+  });
+
   it.each([[[0]], [[320, 0]]])(
     "rejeita peso zero em %j antes de persistir qualquer parte da entrada",
     async (weights) => {

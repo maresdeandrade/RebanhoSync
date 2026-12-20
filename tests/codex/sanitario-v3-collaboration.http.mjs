@@ -259,9 +259,10 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
         await first.query('begin'); await second.query('begin');
         await first.query('update public.animais set pai_id=$1 where id=$2',[b,a]);
         const competing = second.query('update public.animais set pai_id=$1 where id=$2',[a,b]);
+        const rejected = assert.rejects(competing, /ANIMAL_GENEALOGY_CYCLE/);
         await new Promise(resolve => setTimeout(resolve, 100));
         await first.query('commit');
-        await assert.rejects(competing, /ANIMAL_GENEALOGY_CYCLE/);
+        await rejected;
         await second.query('rollback');
         const result = await first.query('select pai_id from public.animais where id=$1',[b]);
         assert.equal(result.rows[0].pai_id,null);
@@ -277,9 +278,10 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
         await first.query('begin'); await second.query('begin');
         await first.query("insert into public.animais(id,fazenda_id,identificacao,sexo) values ($1,$2,$3,'M')",[a,farm,`Á ${tag}`]);
         const competing=second.query("insert into public.animais(id,fazenda_id,identificacao,sexo) values ($1,$2,$3,'M')",[b,farm,`a${tag.toLowerCase()}`]);
+        const rejected=assert.rejects(competing, error => error.code === '23505');
         await new Promise(resolve => setTimeout(resolve,100));
         await first.query('commit');
-        await assert.rejects(competing, error => error.code === '23505');
+        await rejected;
         await second.query('rollback');
         await first.query("insert into public.animais(id,fazenda_id,identificacao,sexo) values ($1,$2,$3,'M')",[c,other,`a${tag.toLowerCase()}`]);
       } finally { await Promise.allSettled([first.end(),second.end()]); }
@@ -347,6 +349,22 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       assert.equal(sql(`select pasto_id from public.lotes where id='${lot}'`),origin);
       assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'1');
     });
+    if(process.env.J14_TERMINAL_INTEGRATION==='1') await t.test('J14 IndexedDB, lost ACK and replay through real Edge',()=>{
+      runOwner.dependency(1); let finished=false;
+      try {
+        execFileSync(process.execPath,['node_modules/vitest/vitest.mjs','run','--maxWorkers=1','tests/codex/j14-terminal-http.integration.test.ts'],{
+          encoding:'utf8',timeout:120000,stdio:['ignore','pipe','pipe'],env:{...process.env,
+            J14_TEST_DISPOSABLE:'1',J14_TEST_DB_URL:`postgresql://postgres:${password}@127.0.0.1:${new URL(port(db)).port}/postgres`,
+            VITE_SUPABASE_URL:base,VITE_SUPABASE_FUNCTIONS_URL:base+'/functions/v1',VITE_SUPABASE_PUBLISHABLE_KEY:anon,
+          },
+        });
+        finished=true;
+      } catch(error) {
+        finished=Number.isInteger(error.status) && !error.signal;
+        const diagnostic=String(error.stdout??'')+'\n'+String(error.stderr??'');
+        throw new Error(diagnostic.replaceAll(secret,'[redacted]').replaceAll(service,'[redacted]').replaceAll(anon,'[redacted]').replaceAll(password,'[redacted]'));
+      } finally { if(finished) runOwner.dependency(-1); }
+    });
     if(process.env.J10_LOT_PASTURE_INTEGRATION==='1') await t.test('writer offline reconcilia pela Edge e snapshot reais',()=>{
       const lot=randomUUID(), pasture=randomUUID();
       sql(`insert into public.lotes(id,fazenda_id,nome) values('${lot}','${farm}','J10 writer lot'); insert into public.pastos(id,fazenda_id,nome) values('${pasture}','${farm}','J10 writer pasture');`);
@@ -371,9 +389,10 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
       const fact={table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:death,fazenda_id:farm,animal_id:animals[0],dominio:'obito',occurred_at:'2026-11-04T12:00:00Z'}};
       const cancel={domain:'obito_agenda_v1',client_op_id:randomUUID(),agenda_id:ordinary,animal_id:animals[0],death_event_id:death,fazenda_id:farm};
       const dispense={...op('death_participant',{agenda_id:a,animal_id:animals[0],death_event_id:death}),client_tx_id:tx};
-      const body={client_id:'http-fixture-device',fazenda_id:farm,client_tx_id:tx,ops:[fact,cancel,dispense]};
+      const state={table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:Number(sql(`select revision from public.animais where id='${animals[0]}'`)),record:{id:animals[0],status:'morto',data_saida:'2026-11-04',lote_id:null}};
+      const body={client_id:'http-fixture-device',fazenda_id:farm,client_tx_id:tx,ops:[fact,state,cancel,dispense]};
       const result=await api('/functions/v1/sync-batch',owner.token,'POST',body);
-      assert.equal(result.status,200); assert.equal(result.data.results.length,3);
+      assert.equal(result.status,200); assert.equal(result.data.results.length,4);
       assert(result.data.results.every(r=>r.status==='APPLIED'),JSON.stringify(result.data.results.map(r=>({status:r.status,reason:r.reason_code}))));
       const replay=await api('/functions/v1/sync-batch',owner.token,'POST',body);
       assert.equal(replay.status,200); assert(replay.data.results.every(r=>r.status==='APPLIED'));
@@ -395,6 +414,521 @@ test('Agenda V3 through real Auth, Edge, RPC, PostgreSQL and authenticated pull'
         actor_user_id:owner.id,fazenda_id:farm,command:'death_participant',operation_args:{},receipt_only:false,
       });
       assert.equal(directSanitary.status,403);
+    });
+    await t.test('estado de óbito isolado não é persistido',async()=>{
+      const animal=randomUUID(), tx=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','J14 death incomplete','F')`);
+      const ops=[{table:'animais',action:'UPDATE',client_op_id:randomUUID(),
+        expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),
+        record:{id:animal,status:'morto',data_saida:'2026-12-16',lote_id:null}}];
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-incomplete',fazenda_id:farm,client_tx_id:tx,ops});
+      assert.equal(response.data.results[0].reason_code,'DEATH_ATOMIC_GROUP_REQUIRED');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      const event=randomUUID();
+      const fact=[{table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:event,animal_id:animal,dominio:'obito',occurred_at:'2026-12-16T12:00:00Z'}}];
+      const partial=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-incomplete',fazenda_id:farm,client_tx_id:randomUUID(),ops:fact});
+      assert.equal(partial.data.results[0].reason_code,'DEATH_ATOMIC_GROUP_REQUIRED');
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0');
+    });
+    await t.test('óbito não confirma quando agenda remota pendente ficou fora do gesto offline',async()=>{
+      const animal=randomUUID(), agendaId=randomUUID(), event=randomUUID(), tx=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','J14 remote agenda','F');
+        insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista) values('${agendaId}','${farm}','${animal}','ecc','ecc','agendado',current_date)`);
+      const ops=[
+        {table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:event,animal_id:animal,dominio:'obito',occurred_at:'2026-11-04T12:00:00Z'}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),record:{id:animal,status:'morto',data_saida:'2026-11-04',lote_id:null}},
+      ];
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-stale-agenda',fazenda_id:farm,client_tx_id:tx,ops});
+      assert(response.data.results?.every(r=>r.status==='CONFLICT'),JSON.stringify(response.data));
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0');
+      assert.equal(sql(`select status from public.agenda_itens where id='${agendaId}'`),'agendado');
+    });
+    await t.test('óbito rejeita participante sanitário remoto ausente do gesto offline',async()=>{
+      const animal=randomUUID(), agendaId=randomUUID(), event=randomUUID(), tx=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','J14 remote sanitary','F')`);
+      await applied(op('create_agenda',{agenda:{id:agendaId,dedup_key:agendaId,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:[animal]}));
+      const ops=[
+        {table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:event,animal_id:animal,dominio:'obito',occurred_at:'2026-11-04T12:00:00Z'}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),record:{id:animal,status:'morto',data_saida:'2026-11-04',lote_id:null}},
+      ];
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-stale-sanitary',fazenda_id:farm,client_tx_id:tx,ops});
+      assert(response.data.results?.every(r=>r.status==='CONFLICT'),JSON.stringify(response.data));
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0');
+    });
+    await t.test('óbito completo preserva participantes e confirma replay por HTTP',async()=>{
+      const animal=animals[8], otherAnimal=animals[9], sanitary=randomUUID(), ordinary=randomUUID(), event=randomUUID(), tx=randomUUID();
+      await applied(op('create_agenda',{agenda:{id:sanitary,dedup_key:sanitary,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:[animal,otherAnimal]}));
+      sql(`insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista)
+        values('${ordinary}','${farm}','${animal}','ecc','ecc','agendado',current_date)`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      const fact={table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:event,fazenda_id:farm,animal_id:animal,dominio:'obito',occurred_at:'2026-11-04T12:00:00Z',source_task_id:ordinary,payload:{causa:'doenca'}}};
+      const state={table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:revision,record:{id:animal,status:'morto',data_saida:'2026-11-04',lote_id:null}};
+      const cancel={domain:'obito_agenda_v1',client_op_id:randomUUID(),agenda_id:ordinary,animal_id:animal,death_event_id:event,fazenda_id:farm};
+      const dispense={...op('death_participant',{agenda_id:sanitary,animal_id:animal,death_event_id:event}),client_tx_id:tx};
+      const body={client_id:'http-fixture-device',fazenda_id:farm,client_tx_id:tx,ops:[fact,state,cancel,dispense]};
+      const first=await api('/functions/v1/sync-batch',owner.token,'POST',body);
+      if (!first.data.results?.every(r=>r.status==='APPLIED')) {
+        const command={fazenda_id:farm,client_id:body.client_id,client_tx_id:tx,client_op_id:fact.client_op_id,
+          state_op_id:state.client_op_id,animal_id:animal,expected_revision:revision,data_saida:state.record.data_saida,
+          event:fact.record,agendas:[{agenda_id:ordinary,client_op_id:cancel.client_op_id}],sanitary:[dispense]};
+        sql(`set role service_role; select public.internal_animal_death_v1('${owner.id}','${JSON.stringify(command)}'::jsonb)`);
+      }
+      assert(first.data.results?.every(r=>r.status==='APPLIED'),JSON.stringify(first.data));
+      const replay=await api('/functions/v1/sync-batch',owner.token,'POST',body);
+      assert(replay.data.results?.every(r=>r.status==='APPLIED'),JSON.stringify(replay.data));
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'morto');
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'1');
+      assert.equal(sql(`select source_task_id from public.eventos where id='${event}'`),ordinary);
+      assert.equal((await pull('agenda_itens',`id=eq.${ordinary}`))[0].status,'cancelado');
+      const participants=await pull('sanitario_agenda_animais_v2',`agenda_id=eq.${sanitary}`);
+      assert.equal(participants.find(p=>p.animal_id===animal).not_executed_reason,`obito:${event}`);
+      assert.equal(participants.find(p=>p.animal_id===otherAnimal).planned_status,'planejado');
+    });
+    await t.test('óbito reverte Evento, estado e agenda quando dispensa sanitária conflita',async()=>{
+      const animal=animals[10], sanitary=randomUUID(), ordinary=randomUUID(), event=randomUUID(), tx=randomUUID();
+      await applied(op('create_agenda',{agenda:{id:sanitary,dedup_key:sanitary,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:[animal]}));
+      sql(`insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista)
+        values('${ordinary}','${farm}','${animal}','ecc','ecc','agendado',current_date)`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      const fact={table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:event,fazenda_id:farm,animal_id:animal,dominio:'obito',occurred_at:'2026-11-04T12:00:00Z'}};
+      const state={table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:revision,record:{id:animal,status:'morto',data_saida:'2026-11-04',lote_id:null}};
+      const cancel={domain:'obito_agenda_v1',client_op_id:randomUUID(),agenda_id:ordinary,animal_id:animal,death_event_id:event,fazenda_id:farm};
+      const dispense={...op('death_participant',{agenda_id:sanitary,animal_id:animals[11],death_event_id:event}),client_tx_id:tx};
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'http-fixture-device',fazenda_id:farm,client_tx_id:tx,ops:[fact,state,cancel,dispense]});
+      assert(response.data.results.every(r=>r.status!=='APPLIED'),JSON.stringify(response.data));
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal(sql(`select status from public.agenda_itens where id='${ordinary}'`),'agendado');
+    });
+    await t.test('óbito transacional rejeita revisão obsoleta e confirma replay',()=>{
+      const animal=animals[7], event=randomUUID(), agendaId=randomUUID(), opId=randomUUID(), tx=randomUUID();
+      sql(`insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista)
+        values('${agendaId}','${farm}','${animal}','ecc','ecc','agendado',current_date)`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      const command={fazenda_id:farm,client_id:'j14-death',client_tx_id:tx,client_op_id:opId,animal_id:animal,
+        expected_revision:revision,data_saida:'2026-12-16',
+        event:{id:event,animal_id:animal,dominio:'obito',occurred_at:'2026-12-16T12:00:00Z',payload:{causa:'doenca'}},
+        agendas:[{agenda_id:agendaId,client_op_id:randomUUID()}]};
+      const invoke=(actor,value)=>sql(`set role service_role; select public.internal_animal_death_v1('${actor}','${JSON.stringify(value)}'::jsonb)`);
+      assert.throws(()=>invoke(outsider.id,command));
+      assert.throws(()=>invoke(owner.id,{...command,expected_revision:revision+1}));
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0');
+      assert.equal(sql(`select status from public.agenda_itens where id='${agendaId}'`),'agendado');
+      assert.equal(JSON.parse(invoke(owner.id,command)).replayed,false);
+      assert.equal(JSON.parse(invoke(owner.id,command)).replayed,true);
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'morto');
+      assert.equal(sql(`select status from public.agenda_itens where id='${agendaId}'`),'cancelado');
+    });
+    await t.test('óbito não confirma fato ou agenda diante de revisão concorrente',async()=>{
+      const animal=animals[4], event=randomUUID(), agendaId=randomUUID(), tx=randomUUID();
+      sql(`insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista)
+        values('${agendaId}','${farm}','${animal}','ecc','ecc','agendado',current_date)`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      sql(`update public.animais set observacoes='concorrência J14' where id='${animal}'`);
+      const ops=[
+        {table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:event,fazenda_id:farm,animal_id:animal,dominio:'obito',occurred_at:'2026-12-16T12:00:00Z'}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:revision,record:{id:animal,status:'morto',data_saida:'2026-12-16'}},
+        {domain:'obito_agenda_v1',client_op_id:randomUUID(),agenda_id:agendaId,animal_id:animal,death_event_id:event,fazenda_id:farm},
+      ];
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-concurrency',fazenda_id:farm,client_tx_id:tx,ops});
+      assert.equal(response.status,200);
+      assert.equal(sql(`select count(*) from public.eventos where id='${event}'`),'0','Evento não deve confirmar com estado obsoleto');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal(sql(`select status from public.agenda_itens where id='${agendaId}'`),'agendado');
+    });
+    await t.test('retirada trata agendas compartilhadas atomicamente e preserva histórico',async()=>{
+      const animal=randomUUID(), peer=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID();
+      const ordinary=randomUUID(), completed=randomUUID(), sanitary=randomUUID(), tx=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','${animal}','F'),('${peer}','${farm}','${peer}','F');
+        insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Agenda fixture');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Agenda society','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${link}','${farm}','${society}','${animal}','2026-01-01');
+        insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista)
+          values('${ordinary}','${farm}','${animal}','ecc','ecc','agendado',current_date),('${completed}','${farm}','${animal}','ecc','ecc','concluido',current_date);`);
+      await applied(op('create_agenda',{agenda:{id:sanitary,dedup_key:sanitary,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:[animal,peer]}));
+      const participation=randomUUID();
+      await applied(op('manage_agenda',{agenda_id:sanitary,action:'participate',participation_id:participation}));
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      const command={fazenda_id:farm,client_tx_id:tx,client_op_id:randomUUID(),animal_id:animal,link_id:link,
+        expected_revision:revision,data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',link_payload:{physicalRemoval:true}};
+      const invoke=(actor,value)=>JSON.parse(sql(`set role service_role; select public.internal_animal_withdrawal_batch_v1('${actor}','${JSON.stringify([value])}'::jsonb)`))[0];
+      assert.throws(()=>invoke(outsider.id,command));
+      assert.throws(()=>invoke(owner.id,{...command,expected_revision:revision+1}));
+      assert.equal(sql(`select status from public.agenda_itens where id='${ordinary}'`),'agendado');
+      assert.equal(sql(`select planned_status from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${animal}'`),'planejado');
+      sql(`create function public.test_withdrawal_abort() returns trigger language plpgsql as $$ begin if new.kind='sanitary' then raise exception 'TEST_ABORT'; end if; return new; end $$;
+        create trigger test_withdrawal_abort before insert on public.animal_withdrawal_agenda_receipts for each row execute function public.test_withdrawal_abort()`);
+      assert.throws(()=>invoke(owner.id,command));
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo');
+      assert.equal(sql(`select status from public.agenda_itens where id='${ordinary}'`),'agendado');
+      assert.equal(sql(`select planned_status from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${animal}'`),'planejado');
+      assert.equal(sql(`select count(*) from public.animal_withdrawal_receipts where client_op_id='${command.client_op_id}'`),'0');
+      sql('drop trigger test_withdrawal_abort on public.animal_withdrawal_agenda_receipts; drop function public.test_withdrawal_abort()');
+      const ops=[
+        {table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:link,status:'encerrado',data_saida:command.data_saida,motivo_saida:command.motivo_saida,payload:command.link_payload}},
+        {table:'animais',action:'UPDATE',client_op_id:command.client_op_id,expected_revision:revision,record:{id:animal,status:'retirado',data_saida:command.data_saida,lote_id:null}},
+      ];
+      const body={client_id:'withdrawal-agenda-fixture',fazenda_id:farm,client_tx_id:tx,ops};
+      assert.equal((await api('/functions/v1/sync-batch',outsider.token,'POST',body)).status,403);
+      const [first,replay]=await Promise.all([
+        api('/functions/v1/sync-batch',owner.token,'POST',body),
+        api('/functions/v1/sync-batch',owner.token,'POST',body),
+      ]);
+      assert(first.data.results.every(r=>r.status==='APPLIED'),JSON.stringify(first.data));
+      assert(replay.data.results.every(r=>r.status==='APPLIED'),JSON.stringify(replay.data));
+      assert.equal([first,replay].filter(r=>r.data.results.every(x=>x.canonical_result.replayed)).length,1);
+      assert.equal(sql(`select status from public.agenda_itens where id='${ordinary}'`),'cancelado');
+      assert.equal(sql(`select status from public.agenda_itens where id='${completed}'`),'concluido');
+      assert.equal(sql(`select planned_status||':'||not_executed_reason from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${animal}'`),`nao_executado:retirada:${link}`);
+      assert.equal(sql(`select planned_status from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${peer}'`),'planejado');
+      assert.equal(sql(`select count(*) from public.animal_withdrawal_agenda_receipts where client_op_id='${command.client_op_id}'`),'2');
+      assert.equal((await api('/rest/v1/animal_withdrawal_agenda_receipts',owner.token)).status,403);
+      assert.throws(()=>sql(`update public.agenda_itens set status='agendado' where id='${ordinary}'`));
+      const connection={host:'127.0.0.1',port:Number(new URL(port(db)).port),database:'postgres',user:'postgres',password};
+      const locker=new pg.Client(connection), contender=new pg.Client(connection), racingEvent=randomUUID(), racingTask=randomUUID();
+      sql(`insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista) values('${racingTask}','${farm}','${peer}','ecc','ecc','agendado',current_date)`);
+      await Promise.all([locker.connect(),contender.connect()]);
+      try {
+        await locker.query('begin');
+        await locker.query('select id from public.agenda_itens where id=$1 for update',[racingTask]);
+        const insertion=contender.query("insert into public.eventos(id,fazenda_id,animal_id,source_task_id,dominio,occurred_at) values($1,$2,$3,$4,'ecc',now())",[racingEvent,farm,peer,racingTask]);
+        const deniedInsertion=assert.rejects(insertion, error=>error.message.includes('WITHDRAWAL_AGENDA_EVENT_CONFLICT'));
+        assert.equal(await Promise.race([deniedInsertion.then(()=>false),delay(150).then(()=>true)]),true);
+        await locker.query("update public.agenda_itens set status='cancelado' where id=$1",[racingTask]);
+        await locker.query("insert into public.animal_withdrawal_agenda_receipts(fazenda_id,client_op_id,animal_id,link_id,agenda_id,kind) values($1,$2,$3,$4,$5,'common')",[farm,randomUUID(),peer,link,racingTask]);
+        await locker.query('commit');
+        await deniedInsertion;
+      } finally { await Promise.allSettled([locker.end(),contender.end()]); }
+      assert.equal(sql(`select count(*) from public.eventos where id='${racingEvent}'`),'0');
+      const lateOrdinary=randomUUID(), lateOrdinaryTx=randomUUID();
+      const ordinaryResult=await send({table:'eventos',action:'INSERT',client_op_id:randomUUID(),client_tx_id:lateOrdinaryTx,
+        record:{id:lateOrdinary,fazenda_id:farm,animal_id:animal,source_task_id:ordinary,dominio:'ecc',occurred_at:'2026-12-17T12:00:00Z'}});
+      assert.notEqual(ordinaryResult.status,'APPLIED',JSON.stringify(ordinaryResult));
+      assert.equal(sql(`select count(*) from public.eventos where id='${lateOrdinary}'`),'0');
+      const inferredEvent=randomUUID(), inferredTx=randomUUID();
+      const inferred=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'old-task-client',fazenda_id:farm,client_tx_id:inferredTx,ops:[
+        {table:'eventos',action:'INSERT',client_op_id:randomUUID(),record:{id:inferredEvent,fazenda_id:farm,animal_id:animal,dominio:'ecc',occurred_at:'2026-12-17T12:00:00Z'}},
+        {table:'agenda_itens',action:'UPDATE',client_op_id:randomUUID(),record:{id:ordinary,status:'concluido',source_evento_id:inferredEvent}},
+      ]});
+      assert(inferred.data.results.every(r=>r.status!=='APPLIED'),JSON.stringify(inferred.data));
+      assert.equal(sql(`select count(*) from public.eventos where id='${inferredEvent}'`),'0');
+      const lateEvent=randomUUID();
+      const late={...op('apply_factual_core',{
+        event:{id:lateEvent,natureza:'primary_execution',source_sanitario_agenda_v2_id:sanitary,occurred_at:'2026-11-04T12:00:00Z',client_recorded_at:'2026-11-04T12:00:00Z',payload:{sanitario_v3_progressive:true,participation_id:participation,participation_sequence:1}},
+        detail:{tipo:'vacinacao',produto_nome_snapshot:'Produto HTTP',dose_quantidade:2,dose_unidade:'mL',via_aplicacao:'SC'},
+        event_animals:[{id:randomUUID(),animal_id:animal}],
+      }),expected_revision:0};
+      const denied=await send(late);
+      assert.notEqual(denied.status,'APPLIED',JSON.stringify(denied));
+      assert.equal(denied.reason_code,'SANITARIO_PARTICIPANT_WITHDRAWN',JSON.stringify(denied));
+      assert.equal(sql(`select count(*) from public.eventos where id='${lateEvent}'`),'0');
+      const staleTask=randomUUID(), staleTx=randomUUID();
+      const forbidden=await api('/rest/v1/agenda_itens',outsider.token,'POST',{id:randomUUID(),fazenda_id:farm,animal_id:animal,dominio:'ecc',tipo:'ecc',status:'agendado',data_prevista:'2026-12-20'});
+      assert.equal(forbidden.status,403,JSON.stringify(forbidden.data));
+      assert(!JSON.stringify(forbidden.data).includes('WITHDRAWN_ANIMAL_AGENDA_CONFLICT'));
+      const staleBody={client_id:'stale-agenda-client',fazenda_id:farm,client_tx_id:staleTx,ops:[
+        {table:'agenda_itens',action:'INSERT',client_op_id:randomUUID(),record:{id:staleTask,animal_id:animal,dominio:'ecc',tipo:'ecc',status:'agendado',data_prevista:'2026-12-20'}}]};
+      for(let attempt=0;attempt<2;attempt++) {
+        const stale=await api('/functions/v1/sync-batch',owner.token,'POST',staleBody);
+        assert.notEqual(stale.data.results?.[0]?.status,'APPLIED',JSON.stringify(stale.data));
+      }
+      assert.equal(sql(`select count(*) from public.agenda_itens where id='${staleTask}'`),'0');
+      const activeTask=randomUUID();
+      sql(`insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista) values('${activeTask}','${farm}','${peer}','ecc','ecc','agendado',current_date)`);
+      const reassign=await api(`/rest/v1/agenda_itens?id=eq.${activeTask}`,owner.token,'PATCH',{animal_id:animal});
+      assert(reassign.status>=400,JSON.stringify(reassign.data));
+      assert.equal(sql(`select animal_id from public.agenda_itens where id='${activeTask}'`),peer);
+      const staleSanitary=randomUUID();
+      const staleSanitaryOp=op('create_agenda',{agenda:{id:staleSanitary,dedup_key:staleSanitary,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:[animal,peer]});
+      assert.notEqual((await send(staleSanitaryOp)).status,'APPLIED');
+      assert.equal(sql(`select count(*) from public.sanitario_agenda_v2 where id='${staleSanitary}'`),'0');
+      assert.equal(sql(`select planned_status from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${peer}'`),'planejado');
+    });
+    await t.test('criação e retirada concorrentes serializam nos dois sentidos',async()=>{
+      const connection={host:'127.0.0.1',port:Number(new URL(port(db)).port),database:'postgres',user:'postgres',password};
+      for(const creationFirst of [true,false]) {
+        const animal=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID(), task=randomUUID(), tx=randomUUID(), agendaOp=randomUUID(), agendaTx=randomUUID();
+        sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','${animal}','F');
+          insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','race');
+          insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro) values('${society}','${farm}','${party}','race','2026-01-01',50,50);
+          insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada) values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+        const command={fazenda_id:farm,client_tx_id:tx,client_op_id:randomUUID(),animal_id:animal,link_id:link,
+          expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',link_payload:{physicalRemoval:true}};
+        const writer=new pg.Client(connection), withdrawal=new pg.Client(connection);
+        await Promise.all([writer.connect(),withdrawal.connect()]);
+        try {
+          await withdrawal.query('set role service_role');
+          await writer.query('begin'); await withdrawal.query('begin');
+          const insert=()=>writer.query("insert into public.agenda_itens(id,fazenda_id,animal_id,dominio,tipo,status,data_prevista,client_id,client_op_id,client_tx_id) values($1,$2,$3,'ecc','ecc','agendado','2026-12-20','race-client',$4,$5)",[task,farm,animal,agendaOp,agendaTx]);
+          const remove=()=>withdrawal.query('select public.internal_animal_withdrawal_batch_v1($1,$2::jsonb)',[owner.id,JSON.stringify([command])]);
+          if(creationFirst) {
+            await insert();
+            const pending=remove(); const observed=pending.then(()=>true,()=>true);
+            assert.equal(await Promise.race([observed,delay(150).then(()=>false)]),false);
+            await writer.query('commit'); await pending; await withdrawal.query('commit');
+            assert.equal(sql(`select status from public.agenda_itens where id='${task}'`),'cancelado');
+            const replay=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'race-client',fazenda_id:farm,client_tx_id:agendaTx,ops:[
+              {table:'agenda_itens',action:'INSERT',client_op_id:agendaOp,record:{id:task,animal_id:animal,dominio:'ecc',tipo:'ecc',status:'agendado',data_prevista:'2026-12-20'}}]});
+            assert.equal(replay.data.results?.[0]?.status,'APPLIED',JSON.stringify(replay.data));
+            assert.equal(sql(`select status from public.agenda_itens where id='${task}'`),'cancelado');
+          } else {
+            await remove();
+            const pending=insert(); const rejected=assert.rejects(pending,error=>error.message.includes('WITHDRAWN_ANIMAL_AGENDA_CONFLICT'));
+            assert.equal(await Promise.race([rejected.then(()=>true),delay(150).then(()=>false)]),false);
+            await withdrawal.query('commit'); await rejected; await writer.query('rollback');
+            assert.equal(sql(`select count(*) from public.agenda_itens where id='${task}'`),'0');
+          }
+          assert.equal(sql(`select status from public.animais where id='${animal}'`),'retirado');
+        } finally { await Promise.allSettled([writer.end(),withdrawal.end()]); }
+      }
+    });
+    await t.test('participante sanitário e retirada concorrentes serializam nos dois sentidos',async()=>{
+      const connection={host:'127.0.0.1',port:Number(new URL(port(db)).port),database:'postgres',user:'postgres',password};
+      for(const creationFirst of [true,false]) {
+        const animal=randomUUID(), peer=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID(), sanitary=randomUUID(), tx=randomUUID();
+        sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','${animal}','F'),('${peer}','${farm}','${peer}','F');
+          insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','sanitary race');
+          insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro) values('${society}','${farm}','${party}','sanitary race','2026-01-01',50,50);
+          insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada) values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+        await applied(op('create_agenda',{agenda:{id:sanitary,dedup_key:sanitary,janela_inicio:'2026-11-04',data_programada:'2026-11-04',acao_sanitaria:'vacinacao',client_recorded_at:'2026-11-04T12:00:00Z'},animal_ids:[peer]}));
+        const command={fazenda_id:farm,client_tx_id:tx,client_op_id:randomUUID(),animal_id:animal,link_id:link,
+          expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',link_payload:{physicalRemoval:true}};
+        const writer=new pg.Client(connection), withdrawal=new pg.Client(connection);
+        await Promise.all([writer.connect(),withdrawal.connect()]);
+        try {
+          await writer.query('set role service_role'); await withdrawal.query('set role service_role');
+          await writer.query('begin'); await withdrawal.query('begin');
+          await writer.query("select set_config('rebanhosync.sanitario_v3_farm',$1,true),set_config('rebanhosync.sanitario_v3_actor',$2,true)",[farm,owner.id]);
+          const insert=()=>writer.query('insert into public.sanitario_agenda_animais_v2(agenda_id,fazenda_id,animal_id) values($1,$2,$3)',[sanitary,farm,animal]);
+          const remove=()=>withdrawal.query('select public.internal_animal_withdrawal_batch_v1($1,$2::jsonb)',[owner.id,JSON.stringify([command])]);
+          if(creationFirst) {
+            await insert(); const pending=remove(); const observed=pending.then(()=>true,()=>true);
+            assert.equal(await Promise.race([observed,delay(150).then(()=>false)]),false);
+            await writer.query('commit'); await pending; await withdrawal.query('commit');
+            assert.equal(sql(`select planned_status from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${animal}'`),'nao_executado');
+          } else {
+            await remove(); const pending=insert(); const rejected=assert.rejects(pending,error=>error.message.includes('WITHDRAWN_ANIMAL_AGENDA_CONFLICT'));
+            assert.equal(await Promise.race([rejected.then(()=>true),delay(150).then(()=>false)]),false);
+            await withdrawal.query('commit'); await rejected; await writer.query('rollback');
+            assert.equal(sql(`select count(*) from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${animal}'`),'0');
+          }
+          assert.equal(sql(`select planned_status from public.sanitario_agenda_animais_v2 where agenda_id='${sanitary}' and animal_id='${peer}'`),'planejado');
+        } finally { await Promise.allSettled([writer.end(),withdrawal.end()]); }
+      }
+    });
+    await t.test('retirada coletiva reverte todos os animais em conflito e permite replay',()=>{
+      const ids=animals.slice(12,14), party=randomUUID(), society=randomUUID(), links=[randomUUID(),randomUUID()], tx=randomUUID();
+      sql(`insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Contraparte coletiva');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Sociedade coletiva','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${links[0]}','${farm}','${society}','${ids[0]}','2026-01-01'),
+                ('${links[1]}','${farm}','${society}','${ids[1]}','2026-01-01')`);
+      const commands=ids.map((animal,i)=>({fazenda_id:farm,client_tx_id:tx,client_op_id:randomUUID(),
+        animal_id:animal,link_id:links[i],expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),
+        data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',link_payload:{physicalRemoval:true}}));
+      const call=(actor,items)=>sql(`set role service_role; select public.internal_animal_withdrawal_batch_v1('${actor}','${JSON.stringify(items)}'::jsonb)`);
+      assert.throws(()=>call(outsider.id,commands));
+      const conflict=commands.map((item,i)=>({...item,expected_revision:item.expected_revision+(i===1?1:0)}));
+      assert.throws(()=>call(owner.id,conflict));
+      assert.equal(sql(`select count(*) from public.animais where id in ('${ids[0]}','${ids[1]}') and status='ativo'`),'2');
+      assert.equal(sql(`select count(*) from public.sociedade_animais where id in ('${links[0]}','${links[1]}') and status='ativo'`),'2');
+      assert.equal(JSON.parse(call(owner.id,commands)).length,2);
+      assert(JSON.parse(call(owner.id,commands)).every(item=>item.replayed===true));
+      assert.throws(()=>call(owner.id,commands.slice(0,1)));
+      assert.equal(sql(`select count(*) from public.animais where id in ('${ids[0]}','${ids[1]}') and status='retirado'`),'2');
+    });
+    await t.test('retirada transacional valida revisão, papel e replay no PostgreSQL',()=>{
+      const animal=animals[6], party=randomUUID(), society=randomUUID(), link=randomUUID(), opId=randomUUID();
+      sql(`insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Contraparte transacional');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Sociedade transacional','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      const command={fazenda_id:farm,client_tx_id:randomUUID(),client_op_id:opId,animal_id:animal,link_id:link,
+        expected_revision:revision,data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',link_payload:{physicalRemoval:true}};
+      const invoke=(actor,value)=>JSON.stringify(JSON.parse(sql(`set role service_role; select public.internal_animal_withdrawal_batch_v1('${actor}','${JSON.stringify([value])}'::jsonb)`))[0]);
+      assert.throws(()=>invoke(outsider.id,command));
+      assert.throws(()=>invoke(owner.id,{...command,expected_revision:revision+1}));
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      const result=JSON.parse(invoke(owner.id,command));
+      assert.equal(result.animal_id,animal);
+      assert.equal(result.replayed,false);
+      assert.equal(JSON.parse(invoke(owner.id,command)).replayed,true);
+      assert.throws(()=>invoke(owner.id,{...command,data_saida:'2026-12-17'}));
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'encerrado');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'retirado');
+    });
+    await t.test('retirada coletiva usa transação e replay pela Edge',async()=>{
+      const ids=animals.slice(14,16), party=randomUUID(), society=randomUUID(), links=[randomUUID(),randomUUID()], tx=randomUUID();
+      sql(`insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Contraparte HTTP coletiva');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Sociedade HTTP coletiva','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${links[0]}','${farm}','${society}','${ids[0]}','2026-01-01'),
+                ('${links[1]}','${farm}','${society}','${ids[1]}','2026-01-01')`);
+      const ops=ids.flatMap((animal,i)=>[
+        {table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:links[i],status:'encerrado',data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',payload:{physicalRemoval:true}}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),
+          record:{id:animal,status:'retirado',data_saida:'2026-12-16',lote_id:null,payload:{sociedadeAnimalId:links[i],physicalRemoval:true}}},
+      ]);
+      const envelope={client_id:'j14-batch',fazenda_id:farm,client_tx_id:tx,ops};
+      const first=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+      assert(first.data.results?.every(r=>r.status==='APPLIED'),JSON.stringify(first.data));
+      const replay=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+      assert(replay.data.results?.every(r=>r.status==='APPLIED' && r.canonical_result.replayed===true),JSON.stringify(replay.data));
+      assert.equal(sql(`select count(*) from public.animais where id in ('${ids[0]}','${ids[1]}') and status='retirado'`),'2');
+    });
+    await t.test('encerramento coletivo inclui sociedade e replay pela Edge',async()=>{
+      const ids=animals.slice(16,18), party=randomUUID(), society=randomUUID(), links=[randomUUID(),randomUUID()], tx=randomUUID();
+      sql(`insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Contraparte HTTP coletiva');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Sociedade HTTP coletiva','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${links[0]}','${farm}','${society}','${ids[0]}','2026-01-01'),
+                ('${links[1]}','${farm}','${society}','${ids[1]}','2026-01-01')`);
+      const ops=ids.flatMap((animal,i)=>[
+        {table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:links[i],status:'encerrado',data_saida:'2026-12-16',motivo_saida:'encerramento_sociedade',payload:{physicalRemoval:true}}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),
+          record:{id:animal,status:'retirado',data_saida:'2026-12-16',lote_id:null,payload:{sociedadeAnimalId:links[i],physicalRemoval:true}}},
+      ]);
+      ops.unshift({table:'sociedades_pecuarias',action:'UPDATE',client_op_id:randomUUID(),record:{id:society,status:'encerrada',data_fim:'2026-12-16'}});
+      const envelope={client_id:'j14-batch',fazenda_id:farm,client_tx_id:tx,ops};
+      const first=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+      assert(first.data.results?.every(r=>r.status==='APPLIED'),JSON.stringify(first.data));
+      const replay=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+      assert(replay.data.results?.every(r=>r.status==='APPLIED' && r.canonical_result.replayed===true),JSON.stringify(replay.data));
+      assert.equal(sql(`select count(*) from public.animais where id in ('${ids[0]}','${ids[1]}') and status='retirado'`),'2');
+      assert.equal(sql(`select status from public.sociedades_pecuarias where id='${society}'`),'encerrada');
+    });
+    await t.test('encerramento patrimonial exige todos os vínculos e aceita replay',async()=>{
+      const animal=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID(), tx=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','J14 society-only','F');
+        insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','J14 society-only');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro) values('${society}','${farm}','${party}','J14 society-only','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada) values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+      const soc={table:'sociedades_pecuarias',action:'UPDATE',client_op_id:randomUUID(),record:{id:society,status:'encerrada',data_fim:'2026-12-16'}};
+      const lnk={table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:link,status:'encerrado',data_saida:'2026-12-16',motivo_saida:'encerramento_sociedade',payload:{physicalRemoval:false}}};
+      const base={client_id:'j14-society',fazenda_id:farm,client_tx_id:tx};
+      const missing=await api('/functions/v1/sync-batch',owner.token,'POST',{...base,ops:[soc]});
+      assert.equal(missing.data.results[0].reason_code,'WITHDRAWAL_LEGACY_REVIEW_REQUIRED');
+      const isolated=await api('/functions/v1/sync-batch',owner.token,'POST',{...base,ops:[lnk]});
+      assert.equal(isolated.data.results[0].reason_code,'WITHDRAWAL_LEGACY_REVIEW_REQUIRED');
+      assert((await api(`/rest/v1/sociedades_pecuarias?id=eq.${society}`,owner.token,'PATCH',soc.record)).status>=400);
+      assert((await api(`/rest/v1/sociedade_animais?id=eq.${link}`,owner.token,'PATCH',lnk.record)).status>=400);
+      assert.equal(sql(`select status from public.sociedades_pecuarias where id='${society}'`),'ativa');
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo');
+      const first=await api('/functions/v1/sync-batch',owner.token,'POST',{...base,ops:[soc,lnk]});
+      assert(first.data.results?.every(r=>r.status==='APPLIED'),JSON.stringify(first.data));
+      const replay=await api('/functions/v1/sync-batch',owner.token,'POST',{...base,ops:[soc,lnk]});
+      assert(replay.data.results?.every(r=>r.status==='APPLIED' && r.canonical_result.replayed),JSON.stringify(replay.data));
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'encerrado');
+      assert.equal(sql(`select status from public.sociedades_pecuarias where id='${society}'`),'encerrada');
+      const otherAnimal=randomUUID(), otherSociety=randomUUID(), otherLink=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${otherAnimal}','${farm}','J14 shared tx','F');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro) values('${otherSociety}','${farm}','${party}','J14 other','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada) values('${otherLink}','${farm}','${otherSociety}','${otherAnimal}','2026-01-01')`);
+      const reused=[{fazenda_id:farm,client_tx_id:tx,client_op_id:randomUUID(),animal_id:otherAnimal,link_id:otherLink,
+        expected_revision:Number(sql(`select revision from public.animais where id='${otherAnimal}'`)),data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',link_payload:{physicalRemoval:true}}];
+      assert.throws(()=>sql(`set role service_role; select public.internal_animal_withdrawal_batch_v1('${owner.id}','${JSON.stringify(reused)}'::jsonb)`));
+      assert.equal(sql(`select status from public.animais where id='${otherAnimal}'`),'ativo');
+      assert.equal(sql(`select status from public.sociedade_animais where id='${otherLink}'`),'ativo');
+    });
+    await t.test('encerramento inclui vínculo de animal já encerrado sem reescrever seu estado',async()=>{
+      const animal=randomUUID(), inactive=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID(), extra=randomUUID(), tx=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo,status) values('${animal}','${farm}','J14 active mixed','F','ativo'),('${inactive}','${farm}','J14 inactive mixed','F','morto');
+        insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','J14 mixed');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro) values('${society}','${farm}','${party}','J14 mixed','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada) values('${link}','${farm}','${society}','${animal}','2026-01-01'),('${extra}','${farm}','${society}','${inactive}','2026-01-01')`);
+      const ops=[
+        {table:'sociedades_pecuarias',action:'UPDATE',client_op_id:randomUUID(),record:{id:society,status:'encerrada',data_fim:'2026-12-16'}},
+        ...[link,extra].map(id=>({table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id,status:'encerrado',data_saida:'2026-12-16',motivo_saida:'encerramento_sociedade',payload:{physicalRemoval:id===link}}})),
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:Number(sql(`select revision from public.animais where id='${animal}'`)),record:{id:animal,status:'retirado',data_saida:'2026-12-16',lote_id:null,payload:{sociedadeAnimalId:link,physicalRemoval:true}}},
+      ];
+      const body={client_id:'j14-mixed',fazenda_id:farm,client_tx_id:tx,ops};
+      const first=await api('/functions/v1/sync-batch',owner.token,'POST',body);
+      assert(first.data.results?.every(r=>r.status==='APPLIED'),JSON.stringify(first.data));
+      const replay=await api('/functions/v1/sync-batch',owner.token,'POST',body);
+      assert(replay.data.results?.every(r=>r.status==='APPLIED' && r.canonical_result.replayed),JSON.stringify(replay.data));
+      assert.equal(sql(`select status from public.animais where id='${inactive}'`),'morto');
+      assert.equal(sql(`select count(*) from public.sociedade_animais where id in ('${link}','${extra}') and status='encerrado'`),'2');
+    });
+    await t.test('retirada legada é bloqueada até explicitação patrimonial',async()=>{
+      const animal=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID();
+      sql(`insert into public.animais(id,fazenda_id,identificacao,sexo) values('${animal}','${farm}','J14 legacy link','F');
+        insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','J14 legacy');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro) values('${society}','${farm}','${party}','J14 legacy','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada) values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+      const ops=[{table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:link,status:'encerrado',data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',payload:{tipo_acao:'retirada_sociedade'}}}];
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-legacy',fazenda_id:farm,client_tx_id:randomUUID(),ops});
+      assert.equal(response.data.results[0].reason_code,'WITHDRAWAL_LEGACY_REVIEW_REQUIRED',JSON.stringify(response.data));
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      const direct=await api(`/rest/v1/sociedade_animais?id=eq.${link}`,owner.token,'PATCH',ops[0].record);
+      assert(direct.status >= 400,JSON.stringify(direct.data));
+      const directPhysical=await api(`/rest/v1/sociedade_animais?id=eq.${link}`,owner.token,'PATCH',{...ops[0].record,payload:{physicalRemoval:true}});
+      assert(directPhysical.status >= 400,JSON.stringify(directPhysical.data));
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo');
+      const explicit=[{...ops[0],record:{...ops[0].record,payload:{...ops[0].record.payload,physicalRemoval:false}}}];
+      const accepted=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-updated',fazenda_id:farm,client_tx_id:randomUUID(),ops:explicit});
+      assert.equal(accepted.data.results[0].status,'APPLIED',JSON.stringify(accepted.data));
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'encerrado');
+    });
+    await t.test('retirada individual confirma estado, vínculo e replay por HTTP',async()=>{
+      const animal=randomUUID(), lot=randomUUID(), party=randomUUID(), society=randomUUID(), link=randomUUID(), tx=randomUUID();
+      sql(`insert into public.lotes(id,fazenda_id,nome) values('${lot}','${farm}','Lote retirada J14');
+        insert into public.animais(id,fazenda_id,identificacao,sexo,lote_id,payload) values('${animal}','${farm}','retirada-http','F','${lot}','{"preservado":true}');
+        insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Contraparte retirada');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Sociedade retirada','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      const ops=[
+        {table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:link,status:'encerrado',data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',payload:{tipo_acao:'retirada_sociedade',physicalRemoval:true}}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:revision,record:{id:animal,status:'retirado',data_saida:'2026-12-16',lote_id:null,payload:{preservado:true,tipo_saida:'retirada_sociedade',physicalRemoval:true}}},
+      ];
+      const envelope={client_id:'j14-withdrawal',fazenda_id:farm,client_tx_id:tx,ops};
+      const partial=await api('/functions/v1/sync-batch',owner.token,'POST',{...envelope,ops:[ops[0]]});
+      assert.equal(partial.data.results[0].reason_code,'WITHDRAWAL_ATOMIC_GROUP_REQUIRED');
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo');
+      const unsupported=await api('/functions/v1/sync-batch',owner.token,'POST',{...envelope,client_tx_id:randomUUID(),ops:[ops[0],{...ops[1],record:{...ops[1].record,pasto_id:randomUUID()}}]});
+      assert(unsupported.data.results.every(r=>r.reason_code==='WITHDRAWAL_ATOMIC_GROUP_REQUIRED'));
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
+      assert.equal((await api('/functions/v1/sync-batch',outsider.token,'POST',envelope)).status,403);
+      const first=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+      assert.deepEqual(first.data.results.map(r=>r.status),['APPLIED','APPLIED'],JSON.stringify(first.data));
+      const replay=await api('/functions/v1/sync-batch',owner.token,'POST',envelope);
+      assert(replay.data.results.every(r=>r.status==='APPLIED' && r.canonical_result.replayed===true));
+      assert.equal(sql(`select status || ':' || (lote_id is null) || ':' || (payload->>'preservado') from public.animais where id='${animal}'`),'retirado:true:true');
+      assert.equal(sql(`select status || ':' || (payload->>'tipo_acao') from public.sociedade_animais where id='${link}'`),'encerrado:retirada_sociedade');
+      assert.equal(sql(`select count(*) from public.animal_withdrawal_receipts where fazenda_id='${farm}' and client_op_id='${ops[1].client_op_id}'`),'1');
+    });
+    await t.test('retirada física não encerra vínculo diante de revisão concorrente',async()=>{
+      const animal=animals[5], party=randomUUID(), society=randomUUID(), link=randomUUID(), tx=randomUUID();
+      sql(`insert into public.contrapartes(id,fazenda_id,nome) values('${party}','${farm}','Contraparte J14');
+        insert into public.sociedades_pecuarias(id,fazenda_id,contraparte_id,nome,data_inicio,percentual_fazenda,percentual_parceiro)
+          values('${society}','${farm}','${party}','Sociedade J14','2026-01-01',50,50);
+        insert into public.sociedade_animais(id,fazenda_id,sociedade_id,animal_id,data_entrada)
+          values('${link}','${farm}','${society}','${animal}','2026-01-01')`);
+      const revision=Number(sql(`select revision from public.animais where id='${animal}'`));
+      sql(`update public.animais set observacoes='concorrência J14' where id='${animal}'`);
+      const ops=[
+        {table:'sociedade_animais',action:'UPDATE',client_op_id:randomUUID(),record:{id:link,status:'encerrado',data_saida:'2026-12-16',motivo_saida:'retirada_sociedade',payload:{physicalRemoval:true}}},
+        {table:'animais',action:'UPDATE',client_op_id:randomUUID(),expected_revision:revision,record:{id:animal,status:'retirado',data_saida:'2026-12-16'}},
+      ];
+      const response=await api('/functions/v1/sync-batch',owner.token,'POST',{client_id:'j14-concurrency',fazenda_id:farm,client_tx_id:tx,ops});
+      assert.equal(response.status,200);
+      assert.equal(sql(`select status from public.sociedade_animais where id='${link}'`),'ativo','Vínculo não deve encerrar com estado obsoleto');
+      assert.equal(sql(`select status from public.animais where id='${animal}'`),'ativo');
     });
     await t.test('real Auth tokens, expired JWT and farm-switch are enforced',async()=>{
       const operation=manage('prepare_close');

@@ -46,6 +46,17 @@ describe("persistência local das consequências de óbito", () => {
 
   afterEach(() => vi.unstubAllGlobals());
 
+  it("bloqueia offline a execução da agenda comum de animal retirado sem apagar fatos", async () => {
+    await db.state_animais.update(animalId, { status: "retirado" });
+    const scheduled = buildEventGesture({ dominio: "pesagem", fazendaId: farmId, animalId, sourceTaskId: agendaId, pesoKg: 333 });
+    await expect(createGesture(farmId, scheduled.ops)).rejects.toThrow("AGENDA_ANIMAL_WITHDRAWN");
+    expect(await db.event_eventos.count()).toBe(0);
+    expect(await db.queue_ops.count()).toBe(0);
+    const historic = buildEventGesture({ dominio: "pesagem", fazendaId: farmId, animalId, pesoKg: 333 });
+    await createGesture(farmId, historic.ops);
+    expect(await db.event_eventos.count()).toBe(1);
+  });
+
   it("farm-switch durante a transação reverte fato e fila juntos", async () => {
     const built = buildEventGesture({ dominio: "obito", fazendaId: farmId, animalId, eventId, causa: "doenca" });
     let checks = 0;

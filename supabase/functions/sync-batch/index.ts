@@ -78,6 +78,8 @@ import {
   type ObitoAgendaOperation,
 } from "./obito-agenda.ts";
 import { isGenericSanitaryInventoryMovement, isLegacyOperation } from "./operation-routing.ts";
+import { executeAnimalWithdrawal, executeSocietyClosure } from "./animal-withdrawal.ts";
+import { executeAnimalDeath } from "./animal-death.ts";
 
 const allowedOrigins = [
   "http://localhost:5173",
@@ -283,9 +285,71 @@ Deno.serve(async (req: Request) => {
 
     console.log(`[sync-batch] User has role: ${membership.role}`);
 
+    const supportedFields = (record: Record<string, unknown>, fields: string[]) =>
+      Object.keys(record).every((key) => [...fields, "fazenda_id", "client_id", "client_op_id", "client_tx_id", "client_recorded_at"].includes(key));
+    const deathLegacy = ops.filter(isLegacyOperation);
+    const deathEvents = deathLegacy.filter((op) =>
+      op.table === "eventos" && op.action === "INSERT" && op.record?.dominio === "obito");
+    const deathStates = deathLegacy.filter((op) =>
+      op.table === "animais" && op.action === "UPDATE" && op.record?.status === "morto");
+    const deathAgendas = ops.filter(isObitoAgendaOperation);
+    const deathSanitary = ops.filter(isSanitarioSyncV2Operation).filter((op) => op.command === "death_participant");
+    const deathEvent = deathEvents[0];
+    const deathState = deathStates[0];
+    const deathBundle = deathEvents.length === 1 && deathStates.length === 1 &&
+      deathLegacy.length === 2 && ops.length === 2 + deathAgendas.length + deathSanitary.length &&
+      deathEvent.record.animal_id === deathState.record.id &&
+      supportedFields(deathEvent.record, ["id", "dominio", "occurred_at", "animal_id", "lote_id", "source_task_id", "source_tx_id", "source_client_op_id", "corrige_evento_id", "sanitario_caso_id", "observacoes", "payload"]) &&
+      supportedFields(deathState.record, ["id", "status", "data_saida", "lote_id"]) &&
+      (deathState.record.lote_id === null || deathState.record.lote_id === undefined) &&
+      deathAgendas.every((op) => op.animal_id === deathState.record.id &&
+        op.death_event_id === deathEvent.record.id && op.fazenda_id === fazenda_id);
+    const withdrawalAnimals = deathLegacy.filter((op) =>
+      op.table === "animais" && op.action === "UPDATE" && op.record?.status === "retirado");
+    const withdrawalLinks = deathLegacy.filter((op) =>
+      op.table === "sociedade_animais" && op.action === "UPDATE" && op.record?.status === "encerrado");
+    const ambiguousWithdrawal = withdrawalLinks.some((op) => {
+      if (!["retirada_sociedade", "encerramento_sociedade"].includes(String(op.record.motivo_saida))) return false;
+      const payload = op.record.payload;
+      return !payload || typeof payload !== "object" || Array.isArray(payload) ||
+        typeof (payload as Record<string, unknown>).physicalRemoval !== "boolean";
+    });
+    const markedWithdrawal = withdrawalLinks.some((op) => {
+      const payload = op.record.payload;
+      return payload && typeof payload === "object" && !Array.isArray(payload) &&
+        (payload as Record<string, unknown>).physicalRemoval === true;
+    });
+    const withdrawalSocieties = deathLegacy.filter((op) =>
+      op.table === "sociedades_pecuarias" && op.action === "UPDATE" && op.record?.status === "encerrada");
+    const withdrawalSociety = withdrawalSocieties[0];
+    const withdrawalPairs = withdrawalAnimals.map((animal) => {
+      const payload = animal.record.payload;
+      const linkId = payload && typeof payload === "object" && !Array.isArray(payload)
+        ? (payload as Record<string, unknown>).sociedadeAnimalId : undefined;
+      const link = withdrawalLinks.find((item) =>
+        item.record.id === linkId || (withdrawalAnimals.length === 1 && withdrawalLinks.length === 1));
+      return { animal, link };
+    });
+    const withdrawalAdditionalLinks = withdrawalLinks.filter((link) =>
+      !withdrawalPairs.some((pair) => pair.link?.client_op_id === link.client_op_id));
+    const withdrawalBatch = withdrawalAnimals.length > 0 &&
+      withdrawalAnimals.length <= withdrawalLinks.length && withdrawalSocieties.length <= 1 &&
+      (withdrawalAdditionalLinks.length === 0 || !!withdrawalSociety) &&
+      (!withdrawalSociety || supportedFields(withdrawalSociety.record, ["id", "status", "data_fim"])) &&
+      ops.length === withdrawalAnimals.length + withdrawalLinks.length + withdrawalSocieties.length &&
+      new Set(withdrawalPairs.map(({ link }) => link?.record.id)).size === withdrawalAnimals.length &&
+      withdrawalAdditionalLinks.every((link) => supportedFields(link.record, ["id", "status", "data_saida", "motivo_saida", "payload"]) && link.record.data_saida === withdrawalSociety?.record.data_fim && link.record.motivo_saida === "encerramento_sociedade") &&
+      withdrawalPairs.every(({ animal, link }) => link &&
+        supportedFields(animal.record, ["id", "status", "data_saida", "lote_id", "payload"]) &&
+        supportedFields(link.record, ["id", "status", "data_saida", "motivo_saida", "payload"]) &&
+        !!link.record.payload && typeof link.record.payload === "object" && !Array.isArray(link.record.payload) &&
+        (link.record.payload as Record<string, unknown>).physicalRemoval === true &&
+        animal.record.data_saida === link.record.data_saida &&
+        (!withdrawalSociety || animal.record.data_saida === withdrawalSociety.record.data_fim) &&
+        (animal.record.lote_id === null || animal.record.lote_id === undefined));
     const hasSanitarioInventoryMovements = ops.some(isGenericSanitaryInventoryMovement);
     const serviceRoleKey =
-      hasSanitarioSyncV2Operations || hasSanitarioInventoryMovements || ops.some(isObitoAgendaOperation)
+      hasSanitarioSyncV2Operations || hasSanitarioInventoryMovements || ops.some(isObitoAgendaOperation) || withdrawalBatch || deathBundle || withdrawalSocieties.length > 0
         ? Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")
         : null;
     const serviceSupabase = serviceRoleKey
@@ -296,6 +360,63 @@ Deno.serve(async (req: Request) => {
           },
         })
       : null;
+
+    if (deathBundle && deathEvent && deathState) {
+      const results = serviceSupabase
+        ? await executeAnimalDeath(serviceSupabase, deathEvent, deathState, deathAgendas, deathSanitary, {
+            farmId: fazenda_id, clientId: client_id, clientTxId: client_tx_id, actorUserId: user_id,
+          })
+        : ops.map((op) => ({ op_id: op.client_op_id, status: "RETRYABLE", reason_code: "DEATH_SERVICE_UNAVAILABLE" }));
+      return new Response(JSON.stringify({ client_tx_id, results }), {
+        status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (deathStates.length > 0 || deathEvents.length > 0) {
+      return new Response(JSON.stringify({ client_tx_id, results: ops.map((op) => ({
+        op_id: op.client_op_id, status: "RETRYABLE", reason_code: "DEATH_ATOMIC_GROUP_REQUIRED",
+      })) }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    if (ambiguousWithdrawal) {
+      return new Response(JSON.stringify({ client_tx_id, results: ops.map((op) => ({
+        op_id: op.client_op_id, status: "RETRYABLE", reason_code: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED",
+      })) }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    if (withdrawalLinks.some(link => link.record.motivo_saida === "encerramento_sociedade") && withdrawalSocieties.length === 0) {
+      return new Response(JSON.stringify({ client_tx_id, results: ops.map(op => ({
+        op_id: op.client_op_id, status: "RETRYABLE", reason_code: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED",
+      })) }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    if (withdrawalAnimals.length > 0 || markedWithdrawal) {
+      if (!withdrawalBatch || !serviceSupabase) {
+        return new Response(JSON.stringify({ client_tx_id, results: ops.map((op) => ({
+          op_id: op.client_op_id, status: "RETRYABLE", reason_code: "WITHDRAWAL_ATOMIC_GROUP_REQUIRED",
+        })) }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+      const pairs = withdrawalPairs.map(({ animal, link }) => ({ animal, link: link! }));
+      const results = await executeAnimalWithdrawal(serviceSupabase, pairs, {
+        farmId: fazenda_id, clientId: client_id, clientTxId: client_tx_id, actorUserId: user_id,
+      }, withdrawalSociety, withdrawalAdditionalLinks);
+      return new Response(JSON.stringify({ client_tx_id, results }), {
+        status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (withdrawalSocieties.length > 0) {
+      const valid = withdrawalSocieties.length === 1 && ops.length === 1 + withdrawalLinks.length &&
+        supportedFields(withdrawalSociety.record, ["id", "status", "data_fim"]) &&
+        withdrawalLinks.every(link => supportedFields(link.record, ["id", "status", "data_saida", "motivo_saida", "payload"]) &&
+          link.record.motivo_saida === "encerramento_sociedade" && link.record.data_saida === withdrawalSociety.record.data_fim &&
+          !!link.record.payload && typeof link.record.payload === "object" && !Array.isArray(link.record.payload) &&
+          (link.record.payload as Record<string, unknown>).physicalRemoval === false);
+      const results = valid && serviceSupabase
+        ? await executeSocietyClosure(serviceSupabase, withdrawalSociety, withdrawalLinks, { farmId: fazenda_id, clientId: client_id, clientTxId: client_tx_id, actorUserId: user_id })
+        : ops.map(op => ({ op_id: op.client_op_id, status: "RETRYABLE", reason_code: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" }));
+      return new Response(JSON.stringify({ client_tx_id, results }), { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
 
     const { data: fazendaConfig, error: fazendaConfigError } = await supabase
       .from("fazendas")
@@ -1722,6 +1843,10 @@ Deno.serve(async (req: Request) => {
           );
 
           if (agendaSourceTaskId) {
+            // Older gestures may carry the source only in the companion agenda
+            // update. Persist that established relationship so the database can
+            // serialize admission against withdrawal cancellation as well.
+            if (!record.source_task_id) record.source_task_id = agendaSourceTaskId;
             const { data: agendaItem, error: agendaError } = await supabase
               .from("agenda_itens")
               .select("id, status, source_evento_id")
@@ -1807,6 +1932,17 @@ Deno.serve(async (req: Request) => {
         const { data, error } = await query!;
 
         if (error) {
+          const legacyRecovery = op.table === "sociedade_animais" && !!op.record.payload &&
+            typeof op.record.payload === "object" && !Array.isArray(op.record.payload) &&
+            "legacyExpectedBefore" in op.record.payload;
+          if (op.table === "sociedade_animais" && error.message?.includes("WITHDRAWAL_LEGACY_STALE")) {
+            results.push({ op_id: op.client_op_id, status: "RETRYABLE", reason_code: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" });
+            continue;
+          }
+          if (legacyRecovery && error.code === "42501") {
+            results.push({ op_id: op.client_op_id, status: "RETRYABLE", reason_code: "WITHDRAWAL_PERMISSION_RETRY" });
+            continue;
+          }
           const normalized = normalizeDbError(error, op);
           if (normalized.status === "APPLIED_ALTERED") {
             results.push({

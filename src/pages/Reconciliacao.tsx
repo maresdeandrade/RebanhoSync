@@ -34,6 +34,7 @@ import { StatusBadge } from "@/components/ui/status-badge";
 import { Toolbar, ToolbarGroup } from "@/components/ui/toolbar";
 import { useAuth } from "@/hooks/useAuth";
 import { retryRejectedOperation } from "@/lib/offline/ops";
+import { confirmLegacyPatrimonialWithdrawal } from "@/lib/offline/withdrawalLegacyRecovery";
 import { resetOfflineFarmData } from "@/lib/offline/reset";
 import {
   exportRejections,
@@ -307,11 +308,11 @@ function describeOperation(
 }
 
 export default function Reconciliacao() {
-  const { activeFarmId } = useAuth();
-  return <ReconciliacaoFarm key={activeFarmId ?? "no-farm"} activeFarmId={activeFarmId} />;
+  const { activeFarmId, role } = useAuth();
+  return <ReconciliacaoFarm key={activeFarmId ?? "no-farm"} activeFarmId={activeFarmId} canManage={role === "owner" || role === "manager"} />;
 }
 
-function ReconciliacaoFarm({ activeFarmId }: { activeFarmId: string | null }) {
+function ReconciliacaoFarm({ activeFarmId, canManage }: { activeFarmId: string | null; canManage: boolean }) {
   // Observe o conteúdo dos gestos e das operações, não apenas o número de rejeições.
   // ACK/retry muda classificação mesmo quando a quantidade preservada é constante.
   const rejectionSnapshot = useLiveQuery(async () => {
@@ -324,6 +325,18 @@ function ReconciliacaoFarm({ activeFarmId }: { activeFarmId: string | null }) {
     const ops = ids.length ? await db.queue_ops.where("client_tx_id").anyOf(ids).toArray() : [];
     return JSON.stringify([rejections, gestures, ops]);
   }, [activeFarmId]);
+  const legacyWithdrawals = useMemo(() => {
+    if (typeof rejectionSnapshot !== "string" || !rejectionSnapshot) return [];
+    try {
+      const [, gestures, operations] = JSON.parse(rejectionSnapshot) as [unknown, Gesture[], Operation[]];
+      return gestures.filter(gesture => gesture.last_error === "WITHDRAWAL_LEGACY_REVIEW_REQUIRED").map(gesture => {
+        const pending = operations.filter(op => op.client_tx_id === gesture.client_tx_id);
+        const link = pending.find(op => op.table === "sociedade_animais");
+        return { gesture, linkId: link?.record?.id as string | undefined, animalId: link?.before_snapshot?.animal_id as string | undefined,
+          canConfirmPatrimonial: pending.length === 1 && link?.record?.motivo_saida === "retirada_sociedade" };
+      });
+    } catch { return []; }
+  }, [rejectionSnapshot]);
   const requestGeneration = useRef(0);
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; requestGeneration.current += 1; }; }, []);
@@ -356,6 +369,18 @@ function ReconciliacaoFarm({ activeFarmId }: { activeFarmId: string | null }) {
   const [isPurging, setIsPurging] = useState(false);
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const [isResetting, setIsResetting] = useState(false);
+  const [resolvingWithdrawal, setResolvingWithdrawal] = useState<string | null>(null);
+
+  const confirmPatrimonial = async (gesture: Gesture) => {
+    if (!activeFarmId || !window.confirm("Confirma que esta retirada era apenas patrimonial e que o animal permaneceu na fazenda?")) return;
+    setResolvingWithdrawal(gesture.client_tx_id);
+    try {
+      await confirmLegacyPatrimonialWithdrawal(activeFarmId, gesture.client_tx_id);
+      showSuccess("Retirada patrimonial preparada para sincronização.");
+    } catch {
+      showError("Não foi possível confirmar o vínculo remoto. O registro continua preservado para revisão.");
+    } finally { setResolvingWithdrawal(null); }
+  };
 
   const hydrateOperations = useCallback(
     async (rejections: Rejection[], replace = false, isCurrent: () => boolean = () => true) => {
@@ -680,6 +705,16 @@ function ReconciliacaoFarm({ activeFarmId }: { activeFarmId: string | null }) {
           </>
         }
       />
+      {legacyWithdrawals.length > 0 ? (
+        <Card><CardContent className="space-y-2 p-4">
+          <p className="font-semibold">Retiradas antigas aguardam revisão</p>
+          <p>Os registros foram preservados neste aparelho. A intenção de saída física não pôde ser confirmada; confira o vínculo e o histórico antes de corrigir o registro.</p>
+          {legacyWithdrawals.map(({ gesture, linkId, animalId, canConfirmPatrimonial }) => <div key={gesture.client_tx_id} className="flex flex-wrap items-center gap-2">
+            <span>Registro {shortId(gesture.client_tx_id)} · vínculo {shortId(linkId)} · animal {shortId(animalId)} · {formatDate(gesture.created_at)}</span>
+            {canConfirmPatrimonial && canManage ? <Button variant="outline" disabled={resolvingWithdrawal !== null} onClick={() => void confirmPatrimonial(gesture)}>Confirmar retirada apenas patrimonial</Button> : <span>Revisão por responsável necessária.</span>}
+          </div>)}
+        </CardContent></Card>
+      ) : null}
 
       <Toolbar>
         <ToolbarGroup className="flex-1 gap-2">

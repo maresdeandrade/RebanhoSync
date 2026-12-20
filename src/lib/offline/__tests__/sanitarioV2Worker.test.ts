@@ -42,7 +42,7 @@ import { setActiveFarmId } from "@/lib/storage";
 import { retryRejectedOperation } from "../ops";
 import { upsertReconciliationObligations } from "../reconciliationObligations";
 import { establishLocalOwnership } from "../ownership";
-import { pullDataForFarm, pullSanitarioV2CutoverState } from "../pull";
+import { pullDataForFarm, pullSanitarioAgendaV2, pullSanitarioV2CutoverState } from "../pull";
 import {
   mapOperationForSync,
   processGesture,
@@ -216,6 +216,85 @@ describe("sanitario_v2 canonical worker/reconcile", () => {
     expect(await db.queue_ops.get(state.client_op_id)).toMatchObject({ sync_state: "REJECTED", death_state: state.death_state });
     expect(await db.sync_reconcile_obligations.get(`${FAZENDA_ID}:factual`)).toMatchObject({ tables: expect.arrayContaining(["animais"]) });
   });
+  it("preserva retirada legada ambígua para revisão após reabertura", async () => {
+    const { gesture } = await seedGesture([], "withdrawal-legacy-review");
+    await db.queue_ops.add({ client_op_id: "legacy-link", client_tx_id: gesture.client_tx_id, op_order: 0,
+      table: "sociedade_animais", action: "UPDATE", created_at: gesture.created_at,
+      record: { id: "link-legacy", fazenda_id: FAZENDA_ID, status: "encerrado", motivo_saida: "retirada_sociedade", payload: { tipo_acao: "retirada_sociedade" } },
+    } as Operation);
+    await processGesture(gesture);
+    db.close(); await db.open();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await db.queue_ops.get("legacy-link")).toMatchObject({ sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" });
+    expect(await loadGesture(gesture.client_tx_id)).toMatchObject({ status: "PENDING", last_error: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" });
+  });
+
+  it("aguarda todas as operações da retirada antes de reenviar o gesto", async () => {
+    const { gesture } = await seedGesture([], "withdrawal-atomic-readiness");
+    await db.queue_ops.bulkAdd([
+      { client_op_id: "withdrawal-link", client_tx_id: gesture.client_tx_id, op_order: 0,
+        table: "sociedade_animais", action: "UPDATE", created_at: gesture.created_at,
+        record: { id: "link-atomic", fazenda_id: FAZENDA_ID, status: "encerrado" } },
+      { client_op_id: "withdrawal-animal", client_tx_id: gesture.client_tx_id, op_order: 1,
+        table: "animais", action: "UPDATE", created_at: gesture.created_at, expected_revision: 1,
+        sync_state: "RETRYABLE", next_attempt_at: "2999-01-01T00:00:00.000Z",
+        record: { id: "animal-atomic", fazenda_id: FAZENDA_ID, status: "retirado" } },
+    ] as Operation[]);
+
+    await processGesture(gesture);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await db.queue_ops.where("client_tx_id").equals(gesture.client_tx_id).count()).toBe(2);
+    expect((await loadGesture(gesture.client_tx_id)).status).toBe("PENDING");
+  });
+
+  it("persiste reconciliação sanitária se pull falha após ACK da retirada", async () => {
+    const { gesture } = await seedGesture([], "withdrawal-sanitary-reconcile");
+    const ops = [
+      { client_op_id: "withdrawal-reconcile-link", client_tx_id: gesture.client_tx_id, op_order: 0,
+        table: "sociedade_animais", action: "UPDATE", created_at: gesture.created_at,
+        record: { id: "link-reconcile", fazenda_id: FAZENDA_ID, status: "encerrado", motivo_saida: "retirada_sociedade", payload: { physicalRemoval: true } } },
+      { client_op_id: "withdrawal-reconcile-animal", client_tx_id: gesture.client_tx_id, op_order: 1,
+        table: "animais", action: "UPDATE", created_at: gesture.created_at, expected_revision: 1,
+        record: { id: "animal-reconcile", fazenda_id: FAZENDA_ID, status: "retirado" } },
+    ] as Operation[];
+    await db.queue_ops.bulkAdd(ops);
+    vi.mocked(pullSanitarioAgendaV2).mockRejectedValue(new Error("offline after ACK"));
+    respondWith(ops.map(op => ({ op_id: op.client_op_id, status: "APPLIED" as const })));
+    await processGesture(gesture);
+    db.close(); await db.open();
+    expect(await db.sync_reconcile_obligations.get(`${FAZENDA_ID}:agenda-v2`)).toBeDefined();
+    expect((await loadGesture(gesture.client_tx_id)).status).toBe("DONE");
+  });
+
+  it("aguarda todas as operações do óbito antes de reenviar o gesto", async () => {
+    const { gesture, ops } = await seedGesture(["death_participant"], "death-atomic-readiness");
+    const animalId = "animal-atomic-readiness";
+    const eventId = "event-atomic-readiness";
+    await db.queue_ops.update(ops[0].client_op_id, {
+      table: "sanitario_v2",
+      sync_state: "RETRYABLE",
+      next_attempt_at: "2999-01-01T00:00:00.000Z",
+      record: { ...ops[0].record, contract_version: 3, fazenda_id: FAZENDA_ID,
+        payload: { agenda_id: "agenda-atomic", animal_id: animalId, death_event_id: eventId } },
+    });
+    await db.queue_ops.bulkAdd([
+      { client_op_id: "death-atomic-event", client_tx_id: gesture.client_tx_id, op_order: 1,
+        table: "eventos", action: "INSERT", created_at: gesture.created_at,
+        record: { id: eventId, fazenda_id: FAZENDA_ID, animal_id: animalId, dominio: "obito" } },
+      { client_op_id: "death-atomic-state", client_tx_id: gesture.client_tx_id, op_order: 2,
+        table: "animais", action: "UPDATE", created_at: gesture.created_at, expected_revision: 1,
+        death_state: { animal_id: animalId, event_id: eventId },
+        record: { id: animalId, fazenda_id: FAZENDA_ID, status: "morto" } },
+    ] as Operation[]);
+
+    await processGesture(gesture);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await db.queue_ops.where("client_tx_id").equals(gesture.client_tx_id).count()).toBe(3);
+    expect((await loadGesture(gesture.client_tx_id)).status).toBe("PENDING");
+  });
+
   it("retoma dispensa após interrupção e reabertura Dexie na fazenda original", async () => {
     const { gesture, ops } = await seedGesture(["death_participant"], "death-restart");
     const operation = { ...ops[0], record: { ...ops[0].record, contract_version: 3, fazenda_id: FAZENDA_ID,

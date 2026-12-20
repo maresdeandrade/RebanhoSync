@@ -243,16 +243,31 @@ function getTargetStageReason(
   const ageInDays = getAgeInDays(animal.data_nascimento);
   const destination = getAnimalProductiveDestination(animal);
   const reproductiveStatus = getMaleReproductiveStatus(animal);
+  const latestWeightKg = getLatestWeightKg(animal.payload);
+  const weaned = hasRecordedWeaning(animal.payload);
+
+  if (
+    config.stage_classification_basis === "peso" &&
+    latestWeightKg !== null &&
+    targetStage !== "cria_neonatal"
+  ) {
+    return `Estagio sugerido a partir do peso registrado de ${latestWeightKg} kg.`;
+  }
+  if (targetStage === "desmamado") {
+    return weaned
+      ? "Desmame registrado e entrada na fase pos-aleitamento."
+      : `Estagio sugerido pelo marco de ${config.weaning_days} dias.`;
+  }
 
   switch (targetStage) {
     case "cria_neonatal":
       return `Faixa neonatal ate ${config.neonatal_days} dias.`;
     case "cria_aleitamento":
       return `Animal ainda em aleitamento antes do marco de ${config.weaning_days} dias.`;
-    case "desmamado":
-      return "Desmame concluido e entrada na fase pos-aleitamento.";
     case "novilha":
-      return `Femea desmamada abaixo de ${config.female_adult_days} dias.`;
+      return weaned
+        ? `Desmame registrado; femea abaixo de ${config.female_adult_days} dias.`
+        : `Estagio sugerido para femea abaixo de ${config.female_adult_days} dias.`;
     case "vaca_adulta":
       return `Femea acima do marco adulto de ${config.female_adult_days} dias.`;
     case "garrote":
@@ -295,10 +310,13 @@ export function resolveAnimalLifecycleSnapshot(
 ): AnimalLifecycleSnapshot {
   const storedStage = getStoredLifeStage(animal.payload);
   const targetStage = inferAnimalLifeStage(animal, config);
+  const ageInDays = getAgeInDays(animal.data_nascimento);
+  const latestWeightKg = getLatestWeightKg(animal.payload);
+  const weaned = hasRecordedWeaning(animal.payload);
   const hasInferenceEvidence = hasConfiguredStageEvidence(
-    getAgeInDays(animal.data_nascimento),
-    getLatestWeightKg(animal.payload),
-    hasRecordedWeaning(animal.payload),
+    ageInDays,
+    latestWeightKg,
+    weaned,
     config,
   );
   const transitionMode =
@@ -322,12 +340,19 @@ export function resolveAnimalLifecycleSnapshot(
       : shouldSuggestTransition
         ? "transition"
         : null;
+  const isWeightBased =
+    config.stage_classification_basis === "peso" &&
+    latestWeightKg !== null &&
+    targetStage !== "cria_neonatal";
   const canAutoApply =
     hasInferenceEvidence &&
     shouldSuggestTransition &&
     (transitionMode === "automatico" ||
       (transitionMode === "hibrido" &&
         config.hybrid_auto_apply_age_stages &&
+        ageInDays !== null &&
+        !isWeightBased &&
+        (!weaned || ageInDays >= config.weaning_days) &&
         isAgeOnlyTransition(currentStage, targetStage)));
 
   return {

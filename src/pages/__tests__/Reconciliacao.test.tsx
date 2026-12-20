@@ -9,6 +9,7 @@ import { useAuth } from "@/hooks/useAuth";
 import Reconciliacao from "@/pages/Reconciliacao";
 import { getRejectionStats, listRejections, appendRejectionReview } from "@/lib/offline/rejections";
 import { retryRejectedOperation } from "@/lib/offline/ops";
+import { confirmLegacyPatrimonialWithdrawal } from "@/lib/offline/withdrawalLegacyRecovery";
 import { db } from "@/lib/offline/db";
 import { showError } from "@/utils/toast";
 import type { Gesture } from "@/lib/offline/types";
@@ -28,6 +29,7 @@ vi.mock("@/lib/offline/rejections", () => ({
 vi.mock("@/lib/offline/ops", () => ({
   retryRejectedOperation: vi.fn(),
 }));
+vi.mock("@/lib/offline/withdrawalLegacyRecovery", () => ({ confirmLegacyPatrimonialWithdrawal: vi.fn() }));
 vi.mock("@/lib/offline/reset", () => ({
   resetOfflineFarmData: vi.fn(),
 }));
@@ -74,11 +76,28 @@ describe("Reconciliacao page", () => {
   const mockedGetRejectionStats = vi.mocked(getRejectionStats);
   const mockedRetryRejectedOperation = vi.mocked(retryRejectedOperation);
 
+  it("apresenta retirada ambígua e exige confirmação explícita patrimonial", async () => {
+    const gesture = { client_tx_id: "tx-legacy", fazenda_id: "farm-1", status: "PENDING", created_at: "2026-12-18T12:00:00Z", last_error: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" };
+    const operation = { client_tx_id: "tx-legacy", table: "sociedade_animais", record: { id: "link-legacy", motivo_saida: "retirada_sociedade" }, before_snapshot: { animal_id: "animal-legacy" } };
+    mockedUseLiveQuery.mockImplementation((() => {
+      let count = 0;
+      return () => (++count % 2 ? JSON.stringify([[], [gesture], [operation]]) : []) as ReturnType<typeof useLiveQuery>;
+    })());
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.mocked(confirmLegacyPatrimonialWithdrawal).mockResolvedValue(undefined);
+    render(<MemoryRouter><Reconciliacao /></MemoryRouter>);
+    expect(screen.getByText("Retiradas antigas aguardam revisão")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Confirmar retirada apenas patrimonial" }));
+    await waitFor(() => expect(confirmLegacyPatrimonialWithdrawal).toHaveBeenCalledWith("farm-1", "tx-legacy"));
+    vi.restoreAllMocks();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
 
     mockedUseAuth.mockReturnValue({
       activeFarmId: "farm-1",
+      role: "owner",
     } as ReturnType<typeof useAuth>);
 
     mockedUseLiveQuery.mockImplementation((() => {

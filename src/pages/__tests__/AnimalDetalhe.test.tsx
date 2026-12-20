@@ -13,6 +13,7 @@ import { selectAnimalWeightPresentation } from "@/lib/insights/animalWeightPrese
 import { formatWeightPerDay } from "@/lib/format/weight";
 import { DEFAULT_FARM_LIFECYCLE_CONFIG } from "@/lib/farms/lifecycleConfig";
 import { DEFAULT_FARM_MEASUREMENT_CONFIG } from "@/lib/farms/measurementConfig";
+import * as offlineOps from "@/lib/offline/ops";
 import type {
   EventoComercial,
   AgendaItem,
@@ -404,6 +405,30 @@ describe("AnimalDetalhe", () => {
         </Routes>
       </MemoryRouter>,
     );
+
+  it.each(["morto", "vendido", "retirado"] as const)(
+    "preserva o estágio histórico ao abrir a ficha de um animal %s",
+    (status) => {
+      const createGesture = vi.spyOn(offlineOps, "createGesture").mockResolvedValue("stage-update");
+      setupMockLiveQuery({
+        animal: makeAnimal({
+          id: "animal-1",
+          identificacao: "Matriz encerrada",
+          sexo: "F",
+          status,
+          data_nascimento: "2020-01-10",
+          payload: { lifecycle: { estagio_vida: "novilha", modo_transicao: "automatico" } },
+        }),
+      });
+
+      try {
+        renderDetail();
+        expect(createGesture).toHaveBeenCalledTimes(0);
+      } finally {
+        createGesture.mockRestore();
+      }
+    },
+  );
 
   it("identifica a lactação inferida como estimativa", () => {
     const birthDate = new Date(Date.now() - 5 * 86_400_000).toISOString().slice(0, 10);

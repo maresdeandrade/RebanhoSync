@@ -207,6 +207,23 @@ it("não executa participante dispensado por óbito nem afeta os demais", async 
   expect((await executeSanitaryAgendaV2(input([animals[1]]))).agendaStatus).toBe("open");
 });
 
+it("não executa participante dispensado por retirada nem afeta os demais", async () => {
+  await db.ops_sanitario_agenda_animais_v2.update([agendaId, animals[0]], {
+    planned_status: "nao_executado", not_executed_reason: `retirada:${crypto.randomUUID()}`,
+  });
+  await expect(executeSanitaryAgendaV2(input([animals[0]]))).rejects.toThrow("SANITARIO_PARTICIPANT_WITHDRAWN");
+  expect(await db.event_eventos.count()).toBe(0);
+  expect(await db.queue_ops.count()).toBe(0);
+  expect((await executeSanitaryAgendaV2(input([animals[1]]))).agendaStatus).toBe("open");
+});
+
+it("não executa offline um animal retirado enquanto a dispensa aguarda sincronização", async () => {
+  await db.state_animais.update(animals[0], { status: "retirado" });
+  await expect(executeSanitaryAgendaV2(input([animals[0]]))).rejects.toThrow("SANITARIO_PARTICIPANT_WITHDRAWN");
+  expect(await db.event_eventos.count()).toBe(0);
+  expect((await executeSanitaryAgendaV2(input([animals[1]]))).agendaStatus).toBe("open");
+});
+
 it("rejects empty, duplicate, cross farm and outside obligation subsets without any persistence", async () => {
   for (const ids of [[], [animals[0], animals[0]], [crypto.randomUUID()]])
     await expect(executeSanitaryAgendaV2(input(ids))).rejects.toThrow();
