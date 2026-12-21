@@ -1457,6 +1457,14 @@ export async function executeSanitaryAgendaV2(
       entry.planned_status === "nao_executado" && entry.not_executed_reason?.startsWith("obito:"))) {
       throw new Error("SANITARIO_PARTICIPANT_DECEASED");
     }
+    if (currentParticipants.some((entry) => entry?.fazenda_id === input.fazendaId &&
+      entry.planned_status === "nao_executado" && entry.not_executed_reason?.startsWith("retirada:"))) {
+      throw new Error("SANITARIO_PARTICIPANT_WITHDRAWN");
+    }
+    const selectedAnimals = await localDb.state_animais.bulkGet(selectedAnimalIds);
+    if (selectedAnimals.some((animal) => animal?.fazenda_id === input.fazendaId && animal.status === "retirado")) {
+      throw new Error("SANITARIO_PARTICIPANT_WITHDRAWN");
+    }
   };
 
   const committed = await localDb.transaction(

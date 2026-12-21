@@ -410,7 +410,8 @@ export function RegistrarSociedadeSection(props: {
           data_saida: dataSaida,
           motivo_saida: "retirada_sociedade",
           payload: {
-            tipo_acao: "retirada_sociedade"
+            tipo_acao: "retirada_sociedade",
+            physicalRemoval
           }
         }
       });
@@ -472,6 +473,7 @@ export function RegistrarSociedadeSection(props: {
     });
 
     for (const link of linksToClose) {
+      const animal = !animalsRemain ? await db.state_animais.get(link.animal_id) : undefined;
       ops.push({
         table: "sociedade_animais",
         action: "UPDATE",
@@ -481,13 +483,13 @@ export function RegistrarSociedadeSection(props: {
           data_saida: dataFim,
           motivo_saida: "encerramento_sociedade",
           payload: {
-            tipo_acao: "encerramento_sociedade"
+            tipo_acao: "encerramento_sociedade",
+            physicalRemoval: animal?.status === "ativo"
           }
         }
       });
 
       if (!animalsRemain) {
-        const animal = await db.state_animais.get(link.animal_id);
         if (animal && animal.status === "ativo") {
           ops.push({
             table: "animais",

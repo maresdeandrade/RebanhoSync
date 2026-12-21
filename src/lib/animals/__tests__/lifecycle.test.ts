@@ -307,6 +307,88 @@ describe("animal lifecycle", () => {
     expect(snapshot.canAutoApply).toBe(false);
   });
 
+  it.each([
+    { mode: "hibrido", autoApply: false },
+    { mode: "automatico", autoApply: true },
+    { mode: "manual", autoApply: false },
+  ] as const)("respects $mode mode for a weight-based transition", ({ mode, autoApply }) => {
+    const animal = createAnimal({
+      sexo: "F",
+      data_nascimento: null,
+      payload: {
+        metrics: { last_weight_kg: 310 },
+        lifecycle: { estagio_vida: "novilha", modo_transicao: mode },
+      },
+    });
+
+    const snapshot = resolveAnimalLifecycleSnapshot(animal, {
+      ...DEFAULT_FARM_LIFECYCLE_CONFIG,
+      stage_classification_basis: "peso",
+    });
+
+    expect(snapshot.targetStage).toBe("vaca_adulta");
+    expect(snapshot.shouldSuggestTransition).toBe(true);
+    expect(snapshot.canAutoApply).toBe(autoApply);
+    expect(snapshot.targetStageReason).toContain("310 kg");
+  });
+
+  it("explains an age-based suggestion without claiming a weaning event", () => {
+    const animal = createAnimal({
+      sexo: "M",
+      data_nascimento: "2025-08-10",
+      payload: { lifecycle: { estagio_vida: "cria_aleitamento" } },
+    });
+
+    const snapshot = resolveAnimalLifecycleSnapshot(animal);
+
+    expect(snapshot.targetStage).toBe("desmamado");
+    expect(snapshot.shouldSuggestTransition).toBe(true);
+    expect(snapshot.targetStageReason).toContain("210 dias");
+  });
+
+  it("does not describe an age-based novilha suggestion as a recorded weaning", () => {
+    const animal = createAnimal({ sexo: "F", data_nascimento: "2025-08-10", payload: { lifecycle: { estagio_vida: "cria_aleitamento" } } });
+    const snapshot = resolveAnimalLifecycleSnapshot(animal);
+    expect(snapshot.targetStage).toBe("novilha");
+    expect(snapshot.targetStageReason).not.toMatch(/desmamad|desmame/i);
+  });
+
+  it("requires confirmation in hybrid mode when weaning precedes the age threshold", () => {
+    const animal = createAnimal({
+      sexo: "F",
+      data_nascimento: "2026-01-01",
+      payload: {
+        lifecycle: { estagio_vida: "cria_aleitamento", modo_transicao: "hibrido" },
+        weaning: { completed_at: "2026-04-01T12:00:00.000Z" },
+      },
+    });
+
+    const snapshot = resolveAnimalLifecycleSnapshot(animal);
+
+    expect(snapshot.targetStage).toBe("novilha");
+    expect(snapshot.shouldSuggestTransition).toBe(true);
+    expect(snapshot.canAutoApply).toBe(false);
+  });
+
+  it("recognizes the age-based neonatal stage even on a farm that classifies by weight", () => {
+    const animal = createAnimal({
+      sexo: "F",
+      data_nascimento: "2026-04-01",
+      payload: {
+        metrics: { last_weight_kg: 40 },
+        lifecycle: { estagio_vida: "cria_aleitamento", modo_transicao: "hibrido" },
+      },
+    });
+
+    const snapshot = resolveAnimalLifecycleSnapshot(animal, {
+      ...DEFAULT_FARM_LIFECYCLE_CONFIG,
+      stage_classification_basis: "peso",
+    });
+
+    expect(snapshot.targetStage).toBe("cria_neonatal");
+    expect(snapshot.canAutoApply).toBe(true);
+  });
+
   it("preserves real transitions (Bezerra -> Novilha)", () => {
     const animal = createAnimal({
       sexo: "F",

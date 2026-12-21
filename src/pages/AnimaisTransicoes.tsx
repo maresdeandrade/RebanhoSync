@@ -245,15 +245,15 @@ export default function AnimaisTransicoes() {
             ? batchTransitionMode
             : currentTransitionMode;
 
-        let payload = buildAnimalClassificationPayload(row.animal.payload, {
+        const classificationPayload = buildAnimalClassificationPayload(row.animal.payload, {
           sexo: row.animal.sexo,
           destinoProdutivo: nextDestino,
           statusReprodutivoMacho: nextStatusReprodutivo,
           modoTransicao: nextTransitionMode,
         });
 
-        payload = buildAnimalLifecyclePayload(
-          payload,
+        const payload = buildAnimalLifecyclePayload(
+          classificationPayload,
           row.targetStage,
           "manual",
           occurredAt,
@@ -284,29 +284,6 @@ export default function AnimaisTransicoes() {
             },
           });
           ops.push(...built.ops);
-        }
-
-        const nextWeaning =
-          destinationLoteId &&
-          canAssignDestinationLote
-            ? {
-                ...(row.animal.payload &&
-                typeof row.animal.payload === "object" &&
-                !Array.isArray(row.animal.payload) &&
-                row.animal.payload.weaning &&
-                typeof row.animal.payload.weaning === "object" &&
-                !Array.isArray(row.animal.payload.weaning)
-                  ? (row.animal.payload.weaning as Record<string, unknown>)
-                  : {}),
-                destination_lote_id: destinationLoteId,
-              }
-            : null;
-
-        if (nextWeaning) {
-          payload = {
-            ...payload,
-            weaning: nextWeaning,
-          };
         }
 
         const { papel_macho, habilitado_monta } = getLegacyMaleFields({

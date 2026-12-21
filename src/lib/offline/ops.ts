@@ -644,6 +644,8 @@ export const createGesture = async (
   let transactionOperationIndex: number | undefined;
   const checkBirthSanitaryAdmission = Boolean(options.enqueueSanitarioAgendaV2 && sanitarioAgendaV2.length &&
     ops.some(op => op.table === "eventos_reproducao" && op.action === "INSERT" && op.record.tipo === "parto"));
+  const scheduledAnimalEvents = ops.filter(op => op.table === "eventos" && op.action === "INSERT" &&
+    op.record.dominio !== "sanitario" && typeof op.record.source_task_id === "string" && typeof op.record.animal_id === "string");
   await db
     .transaction(
       "rw",
@@ -657,6 +659,7 @@ export const createGesture = async (
         ...getAffectedStores(ops),
         ...getInventoryFarmContextStores(ops_input),
         ...(movement ? [db.state_animais] : []),
+        ...(scheduledAnimalEvents.length ? [db.state_animais] : []),
         ...(lotMovement ? [db.state_lotes, db.state_pastos, db.state_pasto_ocupacoes] : []),
         ...(movement && options.enforceOperationalMovementEligibility ? [db.state_lotes] : []),
         ...sanitaryGestureStores(sanitarioAgendaV2.length > 0, Boolean(options.deathConsequences)),
@@ -665,6 +668,11 @@ export const createGesture = async (
         transactionStage = "write-gesture";
         if (checkBirthSanitaryAdmission && !(await canEnqueueBirthSanitaryAgendaV2(fazenda_id)))
           throw new Error("REPRODUCTION_SANITARY_CONTEXT_CHANGED");
+        for (const event of scheduledAnimalEvents) {
+          const animal = await db.state_animais.get(event.record.animal_id as string);
+          if (animal?.fazenda_id === fazenda_id && animal.status === "retirado")
+            throw new Error("AGENDA_ANIMAL_WITHDRAWN");
+        }
         const assertRequiredOwner = async () => {
           if (!options.requiredOwnerUserId) return;
           const owner = await db.local_ownership.get("local-session");

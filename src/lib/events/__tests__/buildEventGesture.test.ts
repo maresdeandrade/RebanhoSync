@@ -14,7 +14,7 @@ describe("buildEventGesture", () => {
     expect(result.ops).toHaveLength(3);
     expect(result.ops[0]).toMatchObject({
       table: "eventos",
-      record: { dominio: "obito", animal_id: "animal-1" },
+      record: { dominio: "obito", animal_id: "animal-1", payload: { causa: "doenca" } },
     });
     expect(result.ops[1]).toMatchObject({
       table: "animais",

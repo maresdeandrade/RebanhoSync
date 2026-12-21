@@ -84,6 +84,7 @@ import { getActiveFarmId } from "@/lib/storage";
 import { getCurrentLocalReadOwnership } from "./localReadBoundary";
 import { evaluateLocalOwnership } from "./ownership";
 import { revalidateRecoveredFarmForSync } from "./farmAccess";
+import { recoverLegacyPhysicalWithdrawal } from "./withdrawalLegacyRecovery";
 import { pullReproductionDiagnosisState } from "@/lib/reproduction/remoteSync";
 import {
   buildCommercialPurchaseEnvelope,
@@ -2425,6 +2426,26 @@ export async function processGesture(gesture: Gesture) {
       .where("client_tx_id")
       .equals(gesture.client_tx_id)
       .toArray();
+    const legacyWithdrawal = queuedOps.some((op) => {
+      if (op.table !== "sociedade_animais" || op.action !== "UPDATE" || op.record?.status !== "encerrado" ||
+          !["retirada_sociedade", "encerramento_sociedade"].includes(String(op.record.motivo_saida))) return false;
+      return !isRecord(op.record.payload) || typeof op.record.payload.physicalRemoval !== "boolean";
+    });
+    if (legacyWithdrawal) {
+      try {
+        const { session } = await getValidSession();
+        await revalidateRecoveredFarmForSync(session, gesture.fazenda_id);
+        if (await recoverLegacyPhysicalWithdrawal(gesture)) return;
+      } catch {
+        // Keep the original operations when the remote state cannot be verified.
+      }
+      await db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+        for (const op of queuedOps) if (op.sync_state !== "REJECTED" && op.sync_state !== "RECONCILE")
+          await db.queue_ops.update(op.client_op_id, { sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" });
+        await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" });
+      });
+      return;
+    }
     if (queuedOps.some((op) => op.sanitary_receipt)) {
       // Restart after receipt installation does not need another remote write.
       // Other domains and terminal siblings retain their exact queued state.
@@ -2520,6 +2541,26 @@ export async function processGesture(gesture: Gesture) {
     const readyOps = selectReproductionReadyOps(queuedOps, queuedOps.filter(
       (op) => op.sync_state !== "REJECTED" && isOperationReadyForSync(op),
     ));
+    const deathEvent = queuedOps.find((op) =>
+      op.table === "eventos" && op.action === "INSERT" && op.record?.dominio === "obito");
+    const deathState = queuedOps.find((op) =>
+      op.table === "animais" && op.action === "UPDATE" && op.record?.status === "morto" &&
+      op.record.id === deathEvent?.record.animal_id);
+    const withdrawal = queuedOps.some((op) =>
+      (op.table === "animais" && op.action === "UPDATE" && op.record?.status === "retirado") ||
+      (op.table === "sociedades_pecuarias" && op.action === "UPDATE" && op.record?.status === "encerrada"));
+    if (((deathEvent && deathState) || withdrawal) && readyOps.length !== queuedOps.length) {
+      const rejected = queuedOps.some((op) => op.sync_state === "REJECTED");
+      const retryDates = queuedOps.map((op) => op.next_attempt_at)
+        .filter((value): value is string => typeof value === "string" && Date.parse(value) > Date.now())
+        .sort();
+      await db.queue_gestures.update(gesture.client_tx_id, {
+        status: rejected ? "REJECTED" : "PENDING",
+        next_attempt_at: retryDates.at(-1),
+        last_error: withdrawal ? "RETIRADA_ATOMIC_OPERATIONS_NOT_READY" : "OBITO_ATOMIC_OPERATIONS_NOT_READY",
+      });
+      return;
+    }
     await recordGestureDiagnostic(gesture.client_tx_id, gesture.fazenda_id, {
       client_op_ids: readyOps.map((op) => op.client_op_id),
     });
@@ -2734,6 +2775,17 @@ export async function processGesture(gesture: Gesture) {
       if (!Array.isArray(result.results)) {
         throw new Error("Invalid sync-batch response: results missing");
       }
+      if (result.results.some(row => row.reason_code === "WITHDRAWAL_LEGACY_REVIEW_REQUIRED")) {
+        await db.transaction("rw", [db.queue_ops, db.queue_gestures], async () => {
+          const current = await db.queue_gestures.get(gesture.client_tx_id);
+          if (current?.status !== "SYNCING") return;
+          for (const op of ops) await db.queue_ops.update(op.client_op_id, {
+            sync_state: "BLOCKED_DEPENDENCY", blocked_reason: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED",
+          });
+          await db.queue_gestures.update(gesture.client_tx_id, { status: "PENDING", last_error: "WITHDRAWAL_LEGACY_REVIEW_REQUIRED" });
+        });
+        return;
+      }
       if (
         result.results.every(
           (row) =>
@@ -2871,6 +2923,9 @@ export async function processGesture(gesture: Gesture) {
           refreshTables.add("eventos_comercial");
         }
 
+        if (remoteTablesTouched.has("sociedade_animais")) refreshTables.add("sociedade_animais");
+        if (remoteTablesTouched.has("sociedades_pecuarias")) refreshTables.add("sociedades_pecuarias");
+
         // Agenda pode ser gerada automaticamente por trigger ao inserir/atualizar animais.
         if (remoteTablesTouched.has("animais")) {
           refreshTables.add("agenda_itens");
@@ -2913,7 +2968,8 @@ export async function processGesture(gesture: Gesture) {
         );
         const agendaV2Touched = Array.from(remoteTablesTouched).some((table) =>
           SANITARIO_AGENDA_V2_REMOTE_TABLES.has(table),
-        );
+        ) || (remoteTablesTouched.has("sociedade_animais") && ops.some((op) =>
+          getRemoteTableName(op.table) === "animais" && op.action === "UPDATE" && op.record?.status === "retirado"));
         const reconciliationRequirements = deriveReconciliationRequirements({
           fazendaId: gesture.fazenda_id,
           factualTables: Array.from(refreshTables),

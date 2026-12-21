@@ -50,7 +50,9 @@ const buildBaseEventOp = (
       corrige_evento_id: input.corrigeEventoId ?? null,
       sanitario_caso_id: sanitarioCasoId ?? null,
       observacoes: input.observacoes ?? null,
-      payload: input.payload ?? {},
+      payload: input.dominio === "obito" && input.causa != null
+        ? { ...(input.payload ?? {}), causa: input.causa }
+        : input.payload ?? {},
     },
   };
 };

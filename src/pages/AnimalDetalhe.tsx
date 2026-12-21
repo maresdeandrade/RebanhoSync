@@ -1321,6 +1321,7 @@ const AnimalDetalhe = () => {
     taxonomySnapshot &&
     animal.sexo === "F" &&
     isFemaleCanonicalReproductionEligible(taxonomySnapshot);
+  const canTransitionLifecycle = animal?.status === "ativo" && !animal.deleted_at;
   const lifecycleSnapshot = animal
     ? resolveAnimalLifecycleSnapshot(animal, farmLifecycleConfig)
     : null;
@@ -1432,7 +1433,7 @@ const AnimalDetalhe = () => {
 
   const applyLifecycleTransition = useCallback(
     async (source: "manual" | "automatico", silent = false) => {
-      if (!animal || !lifecycleSnapshot) return;
+      if (!animal || !canTransitionLifecycle || !lifecycleSnapshot?.shouldSuggestTransition) return;
 
       setIsApplyingLifecycle(true);
       try {
@@ -1467,11 +1468,11 @@ const AnimalDetalhe = () => {
         setIsApplyingLifecycle(false);
       }
     },
-    [animal, lifecycleSnapshot],
+    [animal, canTransitionLifecycle, lifecycleSnapshot],
   );
 
   useEffect(() => {
-    if (!animal || !lifecycleSnapshot?.canAutoApply || isApplyingLifecycle) {
+    if (!canTransitionLifecycle || !lifecycleSnapshot?.canAutoApply || isApplyingLifecycle) {
       return;
     }
 
@@ -1482,8 +1483,8 @@ const AnimalDetalhe = () => {
     autoAppliedStageRef.current = lifecycleSnapshot.targetStage;
     void applyLifecycleTransition("automatico", true);
   }, [
-    animal,
     applyLifecycleTransition,
+    canTransitionLifecycle,
     isApplyingLifecycle,
     lifecycleSnapshot,
   ]);
@@ -2445,7 +2446,7 @@ const AnimalDetalhe = () => {
                   </div>
                 </AnimalTechnicalDetails>
 
-                {lifecycleSnapshot.shouldSuggestTransition ? (
+                {canTransitionLifecycle && lifecycleSnapshot.shouldSuggestTransition ? (
                   <div className="rounded-xl border border-warning/25 bg-warning-muted/50 p-4">
                     <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                       <div className="space-y-1">
