@@ -1,4 +1,6 @@
 import { Suspense, lazy } from "react";
+// A Agenda precisa abrir o primeiro registro mesmo após perder a conexão.
+import Registrar from "./pages/Registrar";
 import PastoDetalhe from "./pages/PastoDetalhe";
 import AnimalDetalhe from "./pages/AnimalDetalhe";
 import AnimalPosParto from "./pages/AnimalPosParto";
@@ -35,7 +37,6 @@ const PastosImportar = lazy(() => import("./pages/PastosImportar"));
 const PastoNovo = lazy(() => import("./pages/PastoNovo"));
 const PastoEditar = lazy(() => import("./pages/PastoEditar"));
 const Agenda = lazy(() => import("./pages/Agenda"));
-const Registrar = lazy(() => import("./pages/Registrar"));
 const Eventos = lazy(() => import("./pages/Eventos"));
 const Financeiro = lazy(() => import("./pages/Financeiro"));
 const Insumos = lazy(() => import("./pages/Insumos"));
