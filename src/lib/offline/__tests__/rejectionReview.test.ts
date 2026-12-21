@@ -3,7 +3,7 @@ import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("../localReadBoundary", () => ({ requireTenantSensitiveAccess: vi.fn(async () => undefined), getCurrentLocalReadOwnership: vi.fn(async () => ({ status: "OWNED", currentUserId: "user-1" })) }));
 import { db } from "../db";
-import { appendRejectionReview } from "../rejections";
+import { appendRejectionReview, removeRejection, purgeRejections } from "../rejections";
 
 describe("revisão explícita de rejeição", () => {
   beforeEach(async () => { await db.queue_rejections.clear(); });
@@ -26,5 +26,21 @@ describe("revisão explícita de rejeição", () => {
     await expect(appendRejectionReview("farm-a", id, "reviewed", " ", true)).rejects.toThrow();
     await expect(appendRejectionReview("farm-b", id, "reviewed", "examinado", true)).rejects.toThrow();
     expect((await db.queue_rejections.get(id))?.review_history).toBeUndefined();
+  });
+
+  it("mantém a revisão do fato tardio enquanto a operação está retida", async () => {
+    const original = { client_tx_id: "late", client_op_id: "fact", fazenda_id: "farm-a", table: "eventos", action: "INSERT", reason_code: "CONFLICT", reason_message: "Agenda cancelada", created_at: "2020-01-01T00:00:00.000Z" };
+    const id = await db.queue_rejections.add(original);
+    await db.queue_ops.add({ client_tx_id: "late", client_op_id: "fact", table: "eventos", action: "INSERT", record: { source_task_id: "cancelled" }, sync_state: "REJECTED", created_at: original.created_at });
+    await appendRejectionReview("farm-a", id, "reviewed", "Conferido", true);
+    expect((await purgeRejections({ olderThanDays: 7, dryRun: true })).deletedCount).toBe(0);
+    expect((await purgeRejections({ olderThanDays: 7, fazendaId: "farm-a" })).deletedCount).toBe(0);
+    expect(await removeRejection("farm-a", id)).toBe(false);
+    await appendRejectionReview("farm-a", id, "reopened", "Nova evidência");
+    expect((await db.queue_rejections.get(id))?.review_history).toHaveLength(2);
+    expect((await db.queue_ops.get("fact"))?.sync_state).toBe("REJECTED");
+    await db.queue_ops.delete("fact");
+    expect(await removeRejection("farm-b", id)).toBe(false);
+    expect(await removeRejection("farm-a", id)).toBe(true);
   });
 });

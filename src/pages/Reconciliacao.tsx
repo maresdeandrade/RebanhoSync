@@ -42,6 +42,7 @@ import {
   listRejections,
   appendRejectionReview,
   purgeRejections,
+  removeRejection,
   triggerDownload,
   type RejectionStats,
 } from "@/lib/offline/rejections";
@@ -651,8 +652,16 @@ function ReconciliacaoFarm({ activeFarmId, canManage }: { activeFarmId: string |
   };
 
   const handleClear = async (rejection: Rejection) => {
-    if (rejection.id == null) return;
-    await db.queue_rejections.delete(rejection.id);
+    if (!activeFarmId || rejection.id == null) return;
+    try {
+      if (!await removeRejection(activeFarmId, rejection.id)) {
+        showError("Não foi possível remover. Verifique se a operação ainda está na fila.");
+        return;
+      }
+    } catch {
+      showError("Não foi possível remover a rejeição.");
+      return;
+    }
     showSuccess("Rejeicao removida.");
     await loadFirstPage();
   };

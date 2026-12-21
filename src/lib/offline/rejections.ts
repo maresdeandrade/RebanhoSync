@@ -30,7 +30,7 @@ export async function appendRejectionReview(
 // Design goals:
 // - Index-backed queries only (no sortBy / no full scans by default)
 // - Cursor pagination by created_at (DESC)
-// - Purge uses primaryKeys() to avoid loading full records into memory
+// - Purge preserves rejections linked to queued operations
 // - Safe handling of missing ids / missing created_at (backfill should exist, but be defensive)
 // =========================================================
 
@@ -254,6 +254,23 @@ export interface PurgeRejectionsResult {
   oldestRemainingAt?: string;
 }
 
+// A operação retida ainda depende da rejeição para revisão e reabertura.
+async function removeAvailable(
+  candidates: ReturnType<typeof db.queue_rejections.toCollection>,
+  dryRun = false,
+) {
+  const pending = new Set(await db.queue_ops.toCollection().primaryKeys());
+  const removable = await candidates.filter(row => !pending.has(row.client_op_id)).primaryKeys();
+  if (!dryRun && removable.length) await db.queue_rejections.bulkDelete(removable);
+  return removable.length;
+}
+
+export async function removeRejection(farm: string, id: number) {
+  await requireTenantSensitiveAccess();
+  return db.transaction("rw", db.queue_rejections, db.queue_ops, async () =>
+    (await removeAvailable(db.queue_rejections.where("id").equals(id).filter(row => row.fazenda_id === farm))) === 1);
+}
+
 export async function purgeRejections(
   opts: PurgeRejectionsOpts,
 ): Promise<PurgeRejectionsResult> {
@@ -261,22 +278,13 @@ export async function purgeRejections(
     Date.now() - opts.olderThanDays * 24 * 60 * 60 * 1000,
   ).toISOString();
 
-  // Prefer fetching only primary keys to avoid pulling full rows into memory.
-  const keys = opts.fazendaId
-    ? await db.queue_rejections
-        .where("[fazenda_id+created_at]")
-        .between([opts.fazendaId, ""], [opts.fazendaId, cutoffISO], true, false)
-        .primaryKeys()
-    : await db.queue_rejections.where("created_at").below(cutoffISO).primaryKeys();
-
-  // Defensive: filter to numeric ids only
-  const toDeleteIds = (keys as Array<number | unknown>).filter(
-    (k): k is number => typeof k === "number",
-  );
-
-  if (!opts.dryRun && toDeleteIds.length > 0) {
-    await db.queue_rejections.bulkDelete(toDeleteIds);
-  }
+  const deletedCount = await db.transaction("rw", db.queue_rejections, db.queue_ops, async () => {
+    const candidates = opts.fazendaId
+      ? db.queue_rejections.where("[fazenda_id+created_at]")
+          .between([opts.fazendaId, ""], [opts.fazendaId, cutoffISO], true, false)
+      : db.queue_rejections.where("created_at").below(cutoffISO);
+    return removeAvailable(candidates, opts.dryRun);
+  });
 
   // Find oldest remaining record (use indexes)
   let oldestRemainingAt: string | undefined;
@@ -291,7 +299,7 @@ export async function purgeRejections(
     oldestRemainingAt = oldest?.created_at;
   }
 
-  return { deletedCount: toDeleteIds.length, oldestRemainingAt };
+  return { deletedCount, oldestRemainingAt };
 }
 
 // ---------------------------------------------------------
