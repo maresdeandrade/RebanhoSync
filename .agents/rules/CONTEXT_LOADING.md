@@ -14,11 +14,21 @@ Risco crítico prevalece sobre tamanho. Estas rotas não são modos, skills ou g
 
 | Rota | Execução |
 |---|---|
-| A — Patch localizado | Inspecionar → corrigir → testar → revisar diff → entregar. Sem plano formal, delegação ou documento de fase por padrão; gate breve quando aplicável, com as mesmas evidências. Docs/microcopy/triviais sem delta comportamental recebem checks pertinentes, sem teste artificial. |
-| B — Incremento funcional | Inspecionar → plano curto na conversa → implementar → testar resultado funcional observável → entregar pelo gate. |
-| C — Contrato crítico | Diagnóstico dirigido → patch incremental → testes de falha → revisão proporcional → gate. Preservar idempotência, RLS, concorrência, retries, histórico factual, isolamento e compatibilidade. |
+| A — Patch localizado | Agente único por padrão. Inspecionar → corrigir → testar → revisar diff → entregar. Sem plano formal ou documento de fase por padrão; gate breve quando aplicável, com as mesmas evidências. Docs/microcopy/triviais sem delta comportamental recebem checks pertinentes, sem teste artificial. |
+| B — Incremento funcional | Delegar seletivamente quando houver tarefas verificavelmente independentes, com alvos de escrita disjuntos e sem disputa por estado. Inspecionar → plano curto na conversa → implementar → testar resultado funcional observável → entregar pelo gate. |
+| C — Contrato crítico | Centralizar a escrita no orquestrador quando houver superfície compartilhada ou dependência transacional. Diagnóstico dirigido → patch incremental → testes de falha → revisão proporcional → gate. Preservar idempotência, RLS, concorrência, retries, histórico factual, isolamento e compatibilidade. |
 
 Descoberta, diagnóstico e revisão sem autorização de escrita não corrigem. Em IMPLEMENTATION, ao concluir uma skill ou receber NOT READY no gate, retome a implementação para resolver lacunas autorizadas e viáveis; repita só a verificação afetada. O gate não corrige nem amplia autorização. Condições de encerramento seguem `AGENTS.md`.
+
+### Coordenação e delegação
+
+- Somente o orquestrador delega, com até dois auxiliares simultâneos. Justifique exceções pela independência do trabalho, ganho esperado e capacidade do host. Prefira contexto inicial sem herança do histórico quando disponível. Confirme checkout, baseline e fronteiras de escrita; contexto separado não isola arquivos. A regra de escrita centralizada da rota C vale sempre que houver acoplamento. Serialize conflitos reais; auxiliares podem investigar ou revisar em paralelo quando isso não disputar estado.
+- Em cada delegação e devolutiva, preserve diagnóstico e suas incertezas, critérios de aceite, baseline, escopo, arquivos permitidos, contratos, restrições e evidências. Envie e devolva apenas o contexto necessário, com referências, comandos, resultados e trechos pertinentes; use logs integrais somente quando necessários. Delegação não amplia autorização, nem altera contratos, nem substitui evidência comportamental.
+- Após duas tentativas sem nova evidência ou progresso, reclassifique a causa e mude a estratégia. Antes de alterar código por um timeout, identifique a operação, o limite atingido, o último progresso observável e se a execução segue ativa; diferencie espera, problema de ambiente/dependência e defeito reproduzível.
+
+### Piloto MA-02
+
+Até o encerramento do piloto MA-02, registre nas próximas entregas reais uma linha no relato do gate existente com identificação e rota, complexidade e seu fator determinante, estratégia e agentes por papel, tempo humano de intervenção, tempo total decorrido, métricas de tokens disponíveis (consumo ou orçamento, com fonte e escopo), retrabalho e resultado do gate. Meça o tempo total do início da execução até a classificação. Marque métricas indisponíveis como tais; cotas da conta e contagens da saída de ferramentas não medem consumo da entrega.
 
 ## Catálogo dirigido
 
@@ -72,7 +82,7 @@ Adaptações obrigatórias às instruções genéricas do plugin:
 
 - Não impor plano formal, arquivo de plano, aprovação repetida, worktree, dependências, commits ou limpeza por rotina. Decidir isolamento pelo estado Git; respeitar autorização e recursos do host.
 - Observar RED pela causa esperada e GREEN após correção, quando viável; reutilizar RED válido. Refatoração exige caracterização, sem RED artificial. Não apagar trabalho existente para reiniciar TDD nem criar testes artificiais para docs/microcopy.
-- Revisão precisa de alvo/baseline explícitos; patch não commitado inclui staged/untracked, não `HEAD..HEAD`. Autorrevisão não é independente; ao delegar, fornecer escopo, contratos, arquivos permitidos, baseline e proibições. Não simular agente nem alterar configuração global para habilitá-lo.
+- Revisão precisa de alvo/baseline explícitos; patch não commitado inclui staged/untracked, não `HEAD..HEAD`. Toda alteração de alto risco exige revisão por alguém distinto do autor, em qualquer rota. Se indisponível, registre a lacuna no gate. Não simular agente nem alterar configuração global para habilitá-lo.
 - Reutilizar evidências conforme rebanhosync-verification-gate; repetir só as afetadas ou ausentes. Falha crítica não resolvida impede READY. Validações e autorização seguem `rtk.md` e `AGENTS.md`, não o plugin.
 - `prepare-pr` só após READY; integração, publicação e `finishing-a-development-branch` não são continuação automática da entrega.
 
