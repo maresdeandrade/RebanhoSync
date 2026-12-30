@@ -916,7 +916,7 @@ describe("sync worker reconciliation drain", () => {
     ]);
     window.dispatchEvent(new Event("online"));
     await vi.waitFor(() => {
-      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(3);
+      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(4);
     });
     // Reconnect retoma a obrigacao persistida.
     await vi.waitFor(async () => expect(await listReconciliationObligations(activeFarm)).toHaveLength(0));
@@ -929,13 +929,18 @@ describe("sync worker reconciliation drain", () => {
     ]);
     startSyncWorker();
     await vi.waitFor(() => {
-      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(4);
+      expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(5);
     });
     expect(addSpy).toHaveBeenCalledWith("online", expect.any(Function));
     // Startup drain do segundo start drena a obrigacao recriada.
 
     window.dispatchEvent(new Event("online"));
-    await vi.waitFor(() => expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(5));
-    // A reconexão atualiza uma vez a projeção corrente mesmo sem escrita local.
+    await vi.waitFor(() => expect(mocks.pullDataForFarm).toHaveBeenCalledTimes(7));
+    // Cada reconexão atualiza localização e estoque uma vez, mesmo sem escrita local.
+    for (const table of ["insumo_movimentacoes", "lotes"]) {
+      expect(mocks.pullDataForFarm.mock.calls.filter(
+        ([farm, tables]) => farm === activeFarm && tables?.includes(table),
+      )).toHaveLength(2);
+    }
   });
 });

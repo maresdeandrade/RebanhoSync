@@ -3,6 +3,7 @@ import "fake-indexeddb/auto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { supabase } from "@/lib/supabase";
 import { recomputeSanitaryComplianceAfterPullV2 } from "@/lib/sanitario/compliance/sanitaryComplianceV2";
+import { computeLotBalance } from "@/pages/Insumos/helpers/buildInventoryViewModel";
 import { db } from "../db";
 import { pullDataForFarm, pullSanitarioV2CutoverState } from "../pull";
 
@@ -41,6 +42,18 @@ function relation(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function mockFrom(factory: (table: string) => never) {
+  vi.mocked(supabase.from).mockImplementation(table => {
+    const mock = factory(table) as { select: (columns?: string) => { eq: (column: string, value: string) => unknown } };
+    if (table !== "insumo_lotes" && table !== "insumo_movimentacoes") return mock as never;
+    return { select: (columns?: string) => ({ eq: (column: string, value: string) => {
+      const query = mock.select(columns).eq(column, value);
+      if (query && typeof query === "object" && "order" in query) return query;
+      return { order: () => ({ range: async () => await query }) };
+    } }) } as never;
+  });
+}
+
 describe("sanitario v2 ordered pull", () => {
   it.each(["merge", "replace"] as const)("protege dispensa pendente por chave composta e reconcilia após rejeição (%s)", async (mode) => {
     const otherAnimal = crypto.randomUUID();
@@ -54,7 +67,7 @@ describe("sanitario v2 ordered pull", () => {
     await db.queue_ops.put(pending);
     const remote = [{ ...local, planned_status: "planejado", not_executed_reason: null },
       { ...local, animal_id: otherAnimal, planned_status: "executado", not_executed_reason: null }];
-    vi.mocked(supabase.from).mockImplementation(() => ({ select: () => ({ eq: async () => ({ data: remote, error: null }) }) }) as never);
+    mockFrom(() => ({ select: () => ({ eq: async () => ({ data: remote, error: null }) }) }) as never);
     await pullDataForFarm(FARM_ID, ["sanitario_agenda_animais_v2"], { mode });
     expect(await db.ops_sanitario_agenda_animais_v2.get([EVENT_ID, ANIMAL_ID])).toMatchObject({ planned_status: "nao_executado", not_executed_reason: "obito:death" });
     expect(await db.ops_sanitario_agenda_animais_v2.get([EVENT_ID, otherAnimal])).toMatchObject({ planned_status: "executado" });
@@ -78,6 +91,9 @@ describe("sanitario v2 ordered pull", () => {
       db.ops_sanitario_continuidade_solicitacoes.clear(),
       db.local_sanitario_participacoes.clear(),
       db.state_insumo_movimentacoes.clear(),
+      db.state_insumo_lotes.clear(),
+      db.state_insumos.clear(),
+      db.state_insumo_apresentacoes.clear(),
       db.queue_gestures.clear(),
       db.queue_ops.clear(),
       db.state_fazenda_sanidade_config.clear(),
@@ -90,17 +106,21 @@ describe("sanitario v2 ordered pull", () => {
     const pending = { client_op_id: crypto.randomUUID(), client_tx_id: crypto.randomUUID(), domain_op_id: crypto.randomUUID(), table: "sanitario_v2", action: "INSERT" as const, sync_state: "REJECTED" as const, created_at: CREATED_AT,
       record: { domain: "sanitario_v2", command: "manage_agenda", fazenda_id: FARM_ID, payload: { agenda_id: EVENT_ID, action: "prepare_close" } } };
     await db.queue_ops.put(pending);
-    vi.mocked(supabase.from).mockImplementation(() => ({ select: () => ({ eq: async () => ({ error: null, data: [{ id: EVENT_ID, fazenda_id: FARM_ID, status: "fechada", result_revision: 1, updated_at: CREATED_AT }] }) }) }) as never);
+    mockFrom(() => ({ select: () => ({ eq: async () => ({ error: null, data: [{ id: EVENT_ID, fazenda_id: FARM_ID, status: "fechada", result_revision: 1, updated_at: CREATED_AT }] }) }) }) as never);
     await pullDataForFarm(FARM_ID, ["sanitario_agenda_v2"], { mode: "merge" });
     expect((await db.ops_sanitario_agenda_v2.get(EVENT_ID))?.status).toBe("fechada");
     expect(await db.queue_ops.get(pending.client_op_id)).toEqual(pending);
   });
 
-  it.each([false, true])("reconciliação de estoque lê além de 1000 e falha antes do merge: erro=%s", async (failPage) => {
+  it.each(["insumos", "insumo_apresentacoes", "insumo_lotes", "insumo_movimentacoes"])(
+    "pagina %s antes de substituir o cache", async (table) => {
+    const store = db.table("state_" + table);
+    await store.put({ id: "preserved", fazenda_id: FARM_ID });
+    for (const failPage of [true, false]) {
     const rows = Array.from({ length: 1001 }, (_, i) => ({ id: String(i).padStart(4, "0"), fazenda_id: FARM_ID,
       client_op_id: `stock-op-${i}`, tipo: "consumo_sanitario", quantidade_base: 1, insumo_lote_id: "stock-lot" }));
     const ranges: number[][] = [];
-    vi.mocked(supabase.from).mockImplementation(() => {
+    mockFrom(() => {
       let start = 0, end = 999;
       const query = { select: () => query, eq: () => query, order: () => query,
         range: (first: number, last: number) => { start = first; end = last; ranges.push([first, last]); return query; },
@@ -108,12 +128,124 @@ describe("sanitario v2 ordered pull", () => {
           error: failPage && start > 0 ? { message: "stock page unavailable" } : null }).then(resolve) };
       return query as never;
     });
-    const seen = vi.fn(async (data: Record<string, unknown[]>) => { expect(data.insumo_movimentacoes).toHaveLength(1001); return new Set<string>(); });
-    const pending = pullDataForFarm(FARM_ID, ["insumo_movimentacoes"], { mode: "merge",
+    const seen = vi.fn(async (data: Record<string, unknown[]>) => { expect(data[table]).toHaveLength(1001); return new Set<string>(); });
+    const pending = pullDataForFarm(FARM_ID, [table], { mode: "replace",
       reconciliation: { stores: [], select: seen, complete: async () => {} } });
-    if (failPage) { await expect(pending).rejects.toMatchObject({ message: "stock page unavailable" }); expect(await db.state_insumo_movimentacoes.count()).toBe(0); }
-    else { await pending; expect(await db.state_insumo_movimentacoes.count()).toBe(1001); }
+    if (failPage) { await expect(pending).rejects.toMatchObject({ message: "stock page unavailable" }); expect(await store.get("preserved")).toBeDefined(); }
+    else { await pending; expect(await store.count()).toBe(1001); expect(seen).toHaveBeenCalledOnce(); }
     expect(ranges).toEqual([[0, 999], [1000, 1999]]);
+    }
+  });
+
+  const stockTables = ["insumo_movimentacoes", "insumo_lotes"];
+  const lot = { id: "stock", fazenda_id: FARM_ID, saldo_atual_base: 10 };
+  const movement = { id: "movement", fazenda_id: FARM_ID, client_op_id: "stock-op", client_tx_id: "stock-tx",
+    tipo: "ajuste_positivo", insumo_lote_id: lot.id, quantidade_base: 3 };
+  function stockResponse(read: (table: string) => unknown[] | Promise<unknown[]>) {
+    mockFrom((table: string) => {
+      const query = { select: () => query, eq: () => query, order: () => query,
+        range: async () => ({ data: await read(table), error: null }) };
+      return query as never;
+    });
+  }
+
+  it("recusa saldo de uma revisão posterior ao histórico e converge na nova leitura", async () => {
+    await db.state_insumo_lotes.put(lot as never);
+    let committed = false;
+    stockResponse(table => {
+      if (table === "insumo_movimentacoes") return committed ? [movement] : [];
+      committed = true;
+      return [{ ...lot, saldo_atual_base: 13 }];
+    });
+    const complete = vi.fn(async () => {});
+    const read = () => pullDataForFarm(FARM_ID, stockTables, { reconciliation: {
+      stores: [], select: async () => new Set(), complete,
+    } });
+    await expect(read()).rejects.toThrow("INVENTORY_SNAPSHOT_CHANGED");
+    expect(complete).not.toHaveBeenCalled();
+    expect(await db.state_insumo_lotes.get(lot.id)).toEqual(lot);
+    expect(await db.state_insumo_movimentacoes.count()).toBe(0);
+    await read();
+    expect(complete).toHaveBeenCalledOnce();
+    expect((await db.state_insumo_lotes.get(lot.id))?.saldo_atual_base).toBe(13);
+    expect(await db.state_insumo_movimentacoes.count()).toBe(1);
+  });
+
+  it.each([false, true])("reconcilia saldo após rejeição auditável, projeção local=%s", async (projected) => {
+    const rejected = { ...movement, id: "rejected-stock", client_op_id: "rejected-stock-op",
+      tipo: "consumo_sanitario", quantidade_base: 2,
+      source_evento_id: "accepted-fact" };
+    await db.state_insumo_lotes.put({ ...lot, saldo_atual_base: 8 } as never);
+    if (projected) await db.state_insumo_movimentacoes.put({ ...rejected, local_stock_reserved: true } as never);
+    await db.queue_ops.put({ table: "state_insumo_movimentacoes", action: "INSERT", record: rejected,
+      client_tx_id: rejected.client_tx_id, client_op_id: rejected.client_op_id, sync_state: "REJECTED", created_at: CREATED_AT });
+    stockResponse(table => table === "insumo_movimentacoes" ? [movement] : [{ ...lot, saldo_atual_base: 13 }]);
+    await pullDataForFarm(FARM_ID, stockTables);
+    expect((await db.state_insumo_lotes.get(lot.id))?.saldo_atual_base).toBe(projected ? 11 : 13);
+    expect(await db.state_insumo_movimentacoes.get(movement.id)).toBeDefined();
+    expect(Boolean(await db.state_insumo_movimentacoes.get(rejected.id))).toBe(projected);
+    expect((await db.queue_ops.get(rejected.client_op_id))?.sync_state).toBe("REJECTED");
+  });
+
+  it("descarta a leitura sanitária inteira se o estoque mudar durante o cutover", async () => {
+    await db.state_insumo_lotes.put(lot as never);
+    let committed = false;
+    stockResponse(table => {
+      if (table === "insumo_movimentacoes") return committed ? [movement] : [];
+      if (table !== "insumo_lotes") return [];
+      committed = true;
+      return [{ ...lot, saldo_atual_base: 13 }];
+    });
+    const compliance = vi.mocked(recomputeSanitaryComplianceAfterPullV2);
+    await expect(pullSanitarioV2CutoverState(FARM_ID)).rejects.toThrow("INVENTORY_SNAPSHOT_CHANGED");
+    expect(compliance).not.toHaveBeenCalled();
+    expect(await db.state_insumo_lotes.get(lot.id)).toEqual(lot);
+    expect(await db.state_insumo_movimentacoes.count()).toBe(0);
+    await pullSanitarioV2CutoverState(FARM_ID);
+    expect((await db.state_insumo_lotes.get(lot.id))?.saldo_atual_base).toBe(13);
+    expect(await db.state_insumo_movimentacoes.count()).toBe(1);
+    expect(compliance).toHaveBeenCalledOnce();
+  });
+
+  it("não instala saldo antigo quando o ACK chega durante a leitura", async () => {
+    await db.state_insumo_lotes.put(lot as never);
+    await db.state_insumo_movimentacoes.put(movement as never);
+    await db.queue_ops.put({ table: "state_insumo_movimentacoes", action: "INSERT", record: movement,
+      client_tx_id: movement.client_tx_id, client_op_id: movement.client_op_id, sync_state: "PENDING", created_at: CREATED_AT });
+    stockResponse(async table => {
+      if (table === "insumo_movimentacoes") return [];
+      await db.queue_ops.delete(movement.client_op_id);
+      return [lot];
+    });
+    await expect(pullDataForFarm(FARM_ID, stockTables)).rejects.toThrow("INVENTORY_SNAPSHOT_CHANGED");
+    expect(await db.state_insumo_movimentacoes.count()).toBe(1);
+  });
+
+  it.each([false, true])("preserva uma única projeção até o ACK, reserva sanitária=%s", async (sanitary) => {
+    const op = sanitary ? { ...movement, tipo: "consumo_sanitario", quantidade_base: 2 } : movement;
+    await db.state_insumo_lotes.put(lot as never);
+    await db.state_insumo_movimentacoes.put(op as never);
+    await db.queue_ops.put({ table: "state_insumo_movimentacoes", action: "INSERT", record: op,
+      client_tx_id: op.client_tx_id, client_op_id: op.client_op_id, sync_state: "PENDING", created_at: CREATED_AT });
+    const balance = sanitary ? 8 : 13;
+    let accepted = !sanitary;
+    stockResponse(table => table === "insumo_movimentacoes" ? (accepted ? [op] : []) :
+      [{ ...lot, saldo_atual_base: accepted ? balance : 10 }]);
+    const read = () => pullDataForFarm(FARM_ID, stockTables, { reconciliation: {
+      stores: [], select: async rows => {
+        if (!accepted) Object.assign(rows.insumo_lotes[0] as object, { saldo_atual_base: balance });
+        return new Set();
+      }, complete: async () => {},
+    } });
+    await read();
+    const pending = await db.state_insumo_lotes.get(lot.id);
+    expect(computeLotBalance(pending!, await db.state_insumo_movimentacoes.toArray(), new Set([op.client_tx_id]))).toBe(balance);
+    expect(await db.queue_ops.get(op.client_op_id)).toBeDefined();
+    accepted = true;
+    await db.queue_ops.delete(op.client_op_id);
+    await read();
+    expect((await db.state_insumo_lotes.get(lot.id))?.saldo_atual_base).toBe(balance);
+    expect(await db.state_insumo_movimentacoes.count()).toBe(1);
   });
 
   it("protege atualização genérica de perfil e reagendamento pendentes durante reconnect", async () => {
@@ -129,7 +261,7 @@ describe("sanitario v2 ordered pull", () => {
         record: { domain: "sanitario_v2", command: "reschedule_agenda", fazenda_id: FARM_ID, expected_revision: 0,
           payload: { agenda_id: EVENT_ID, data_programada: "2026-11-01" } } },
     ]);
-    vi.mocked(supabase.from).mockImplementation((table: string) => ({
+    mockFrom((table: string) => ({
       select: () => ({ eq: async () => ({ error: null, data: table === "fazenda_sanidade_config"
         ? [{ fazenda_id: FARM_ID, payload: { profile: "remote" }, updated_at: CREATED_AT }]
         : [{ id: EVENT_ID, fazenda_id: FARM_ID, data_programada: "2026-10-01", status: "programada", updated_at: CREATED_AT }] }) }),
@@ -169,7 +301,7 @@ describe("sanitario v2 ordered pull", () => {
           catalog_protocol_item_version_v2_id: item,
         },
       ];
-      vi.mocked(supabase.from).mockImplementation(
+      mockFrom(
         (table: string) =>
           ({
             select: () => ({
@@ -197,7 +329,7 @@ describe("sanitario v2 ordered pull", () => {
   );
 
   it("faz merge append-only idempotente e rejeita colisao divergente", async () => {
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       () =>
         ({
           select: () => ({
@@ -210,7 +342,7 @@ describe("sanitario v2 ordered pull", () => {
     expect(await db.event_eventos_animais.count()).toBe(1);
 
     const canonicalCreatedAt = "2026-07-30T12:00:01.000Z";
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       () =>
         ({
           select: () => ({
@@ -226,7 +358,7 @@ describe("sanitario v2 ordered pull", () => {
       created_at: canonicalCreatedAt,
     });
 
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       () =>
         ({
           select: () => ({
@@ -291,7 +423,7 @@ describe("sanitario v2 ordered pull", () => {
       updated_at: CREATED_AT,
       deleted_at: null,
     };
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       () =>
         ({
           select: () => ({
@@ -326,7 +458,7 @@ describe("sanitario v2 ordered pull", () => {
         executedRoute: "intramuscular",
       },
     };
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       (table: string) =>
         ({
           select: () => ({
@@ -353,7 +485,7 @@ describe("sanitario v2 ordered pull", () => {
       created_at: CREATED_AT,
     });
     const calls: string[] = [];
-    vi.mocked(supabase.from).mockImplementation((table: string) => {
+    mockFrom((table: string) => {
       calls.push(table);
       return {
         select: () => ({
@@ -376,6 +508,7 @@ describe("sanitario v2 ordered pull", () => {
       "sanitario_participacao_operacoes",
       "sanitario_agenda_resultados",
       "sanitario_continuidade_solicitacoes",
+      "insumo_movimentacoes",
     ]);
     expect(await db.queue_gestures.get("tx-pending-before-pull")).toMatchObject(
       { status: "PENDING" },
@@ -394,7 +527,7 @@ describe("sanitario v2 ordered pull", () => {
   });
 
   it("não grava estado parcial nem recalcula conformidade quando uma fonte factual falha", async () => {
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       (table: string) =>
         ({
           select: () => ({
@@ -452,7 +585,7 @@ describe("sanitario v2 ordered pull", () => {
         };
       },
     );
-    vi.mocked(supabase.from).mockImplementation((table: string) => {
+    mockFrom((table: string) => {
       const result =
         table === "eventos"
           ? {
@@ -561,7 +694,7 @@ describe("sanitario v2 ordered pull", () => {
         sync_state: state,
         created_at: CREATED_AT,
       });
-      vi.mocked(supabase.from).mockImplementation(
+      mockFrom(
         (table: string) =>
           ({
             select: () => ({
@@ -642,7 +775,7 @@ describe("sanitario v2 ordered pull", () => {
       deleted_at: null,
       updated_at: CREATED_AT,
     } as never);
-    vi.mocked(supabase.from).mockImplementation(
+    mockFrom(
       (table: string) =>
         ({
           select: () => ({

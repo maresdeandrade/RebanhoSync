@@ -44,11 +44,12 @@ describe("pure inventory view model", () => {
         referenceTimeMs,
       ),
     ).toEqual(projection);
-    expect(buildInventoryViewModel(projection, all).filteredTotals).toEqual({
-      saldo: 16,
-      entradas: 3,
-      saidas: 0,
-    });
+    expect(buildInventoryViewModel(projection, all).filteredTotals).toEqual(
+      new Map([
+        ["kg", { saldo: 15, entradas: 3, saidas: 0 }],
+        ["un", { saldo: 1, entradas: 0, saidas: 0 }],
+      ]),
+    );
     expect(snapshot).toEqual(before);
   });
   it("reuses period results when filtering and honors a newly supplied cutoff", () => {
@@ -64,17 +65,34 @@ describe("pure inventory view model", () => {
     });
     expect(view.lotRows).toBe(projection.lotRows);
     expect(view.categoryOptions).toBe(projection.categoryOptions);
-    expect(view.filteredTotals).toEqual({ saldo: 15, entradas: 3, saidas: 0 });
+    expect(view.filteredTotals).toEqual(
+      new Map([["kg", { saldo: 15, entradas: 3, saidas: 0 }]]),
+    );
     const later = buildInventoryProjection(
       snapshot,
       { ...all, periodDays: 7 },
       referenceTimeMs + 8 * 86400000,
     );
-    expect(buildInventoryViewModel(later, all).filteredTotals).toEqual({
-      saldo: 16,
-      entradas: 0,
-      saidas: 0,
-    });
+    expect(buildInventoryViewModel(later, all).filteredTotals).toEqual(
+      new Map([
+        ["kg", { saldo: 15, entradas: 0, saidas: 0 }],
+        ["un", { saldo: 1, entradas: 0, saidas: 0 }],
+      ]),
+    );
+  });
+  it("does not debit a reservation materialized by sanitary agenda execution twice", () => {
+    const { lotes, movimentacoes, pendingTxIds } = fixture();
+    const movement = { ...movimentacoes[0], tipo: "consumo_sanitario" as const,
+      payload: { source: "sanitary_agenda_execution_v2" } };
+    expect(computeLotBalance(lotes[0], [movement], pendingTxIds)).toBe(10);
+    expect(computeLotBalance(lotes[0], [{ ...movement, payload: {} }], pendingTxIds)).toBe(7);
+  });
+  it("keeps the local delta between ACK and the paired server refresh", () => {
+    const { lotes, movimentacoes } = fixture();
+    const local = { ...movimentacoes[0], client_recorded_at: "2026-12-29T00:00:00Z" };
+    expect(computeLotBalance(lotes[0], [local], new Set())).toBe(13);
+    const remote = { ...local, server_received_at: "2026-12-29T00:01:00Z" };
+    expect(computeLotBalance({ ...lotes[0], saldo_atual_base: 13 }, [remote], new Set())).toBe(13);
   });
   it("ignores other lots, absent transaction IDs and confirmed transactions", () => {
     const snapshot = fixture();
@@ -160,7 +178,7 @@ it("preserves page memo cadence and resets a category invalidated by search", ()
       }),
     { initialProps: { snapshot, filters: { ...all, periodDays: 7 } } },
   );
-  expect(result.current.filteredTotals.entradas).toBe(3);
+  expect(result.current.filteredTotals.get("kg")?.entradas).toBe(3);
   now += 8 * 86400000;
   act(() =>
     rerender({
@@ -174,7 +192,7 @@ it("preserves page memo cadence and resets a category invalidated by search", ()
     }),
   );
   expect(project).toHaveBeenCalledTimes(1);
-  expect(result.current.filteredTotals.entradas).toBe(3);
+  expect(result.current.filteredTotals.get("kg")?.entradas).toBe(3);
   act(() =>
     rerender({
       snapshot,
@@ -190,5 +208,5 @@ it("preserves page memo cadence and resets a category invalidated by search", ()
   expect(result.current.categoryOptions).toEqual(["Sanitário"]);
   expect(setSelectedCategory).toHaveBeenCalledWith("__all_categories__");
   act(() => rerender({ snapshot, filters: { ...all, periodDays: 7 } }));
-  expect(result.current.filteredTotals.entradas).toBe(0);
+  expect(result.current.filteredTotals.get("kg")?.entradas).toBe(0);
 });

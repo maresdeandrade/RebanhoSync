@@ -1004,7 +1004,7 @@ async function reserveSanitaryStockRetry(op: Operation, fazendaId: string) {
   const existing = await db.state_insumo_movimentacoes.get(String(op.record.id));
   if (existing) {
     if (existing.client_op_id !== op.client_op_id || existing.fazenda_id !== fazendaId) throw new Error("REJECTED_OPERATION_IDENTITY_MISMATCH");
-    return;
+    return existing.local_stock_reserved === true;
   }
   const lot = await db.state_insumo_lotes.get(String(op.record.insumo_lote_id));
   const quantity = Number(op.record.quantidade_base);
@@ -1012,6 +1012,7 @@ async function reserveSanitaryStockRetry(op: Operation, fazendaId: string) {
     throw new Error("SANITARIO_INVENTORY_RETRY_INVALID");
   if (lot.saldo_atual_base < quantity) throw new Error("SANITARIO_INVENTORY_RETRY_INSUFFICIENT_BALANCE");
   await db.state_insumo_lotes.update(lot.id, { saldo_atual_base: lot.saldo_atual_base - quantity });
+  return true;
 }
 
 async function reapplyExplicitRejectedOperation(op: Operation, farmId: string) {
@@ -1019,8 +1020,11 @@ async function reapplyExplicitRejectedOperation(op: Operation, farmId: string) {
   if (op.death_cancel && !validLocalDeathAgenda(op, await db.state_agenda_itens.get(String(op.record.id)))) {
     throw new Error("OBITO_AGENDA_RETRY_LOCAL_CONFLICT");
   }
-  if (isSanitaryStockRetry(op)) await reserveSanitaryStockRetry(op, farmId);
-  await reapplyOpLocal(op);
+  const reserved = isSanitaryStockRetry(op) && await reserveSanitaryStockRetry(op, farmId);
+  const localOperation = reserved
+    ? { ...op, record: { ...op.record, local_stock_reserved: true } }
+    : op;
+  await reapplyOpLocal(localOperation);
 }
 
 async function recoverRejectedSanitaryOperation(operation: Operation, rejection: Rejection) {

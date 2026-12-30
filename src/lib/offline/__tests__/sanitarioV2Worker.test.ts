@@ -40,6 +40,7 @@ import { db } from "../db";
 import { supabase } from "@/lib/supabase";
 import { setActiveFarmId } from "@/lib/storage";
 import { retryRejectedOperation } from "../ops";
+import { computeLotBalance } from "@/pages/Insumos/helpers/buildInventoryViewModel";
 import { upsertReconciliationObligations } from "../reconciliationObligations";
 import { establishLocalOwnership } from "../ownership";
 import { pullDataForFarm, pullSanitarioAgendaV2, pullSanitarioV2CutoverState } from "../pull";
@@ -744,7 +745,7 @@ describe("sanitario_v2 canonical worker/reconcile", () => {
     await db.queue_ops.put(ops[0]);
     await db.event_eventos.put({ id: eventId, fazenda_id: FAZENDA_ID, dominio: "sanitario" } as never);
     const movement: Operation = { client_op_id: "terminal-stock-op", client_tx_id: gesture.client_tx_id, op_order: 1,
-      table: "state_insumo_movimentacoes", action: "INSERT", record: { id: "terminal-stock", fazenda_id: FAZENDA_ID,
+      table: "state_insumo_movimentacoes", action: "INSERT", record: { id: "terminal-stock", fazenda_id: FAZENDA_ID, client_tx_id: gesture.client_tx_id, client_recorded_at: gesture.created_at,
         source_evento_id: eventId, tipo: "consumo_sanitario", insumo_lote_id: "stock-lot", quantidade_base: 2 }, created_at: gesture.created_at };
     await db.queue_ops.add(movement);
     await db.state_insumo_lotes.put({ id: "stock-lot", fazenda_id: FAZENDA_ID, saldo_atual_base: 100 } as never);
@@ -765,8 +766,12 @@ describe("sanitario_v2 canonical worker/reconcile", () => {
     expect(pullDataForFarm).toHaveBeenCalledWith(FAZENDA_ID, ["insumo_movimentacoes", "insumo_lotes"], expect.any(Object));
     const rejection = await db.queue_rejections.filter(row => row.client_op_id === movement.client_op_id).first();
     await retryRejectedOperation(rejection!);
-    expect(await db.state_insumo_movimentacoes.get("terminal-stock")).toBeDefined();
-    expect((await db.state_insumo_lotes.get("stock-lot"))?.saldo_atual_base).toBe(98);
+    const localMovement = (await db.state_insumo_movimentacoes.get("terminal-stock"))!;
+    const localLot = (await db.state_insumo_lotes.get("stock-lot"))!;
+    expect(localLot.saldo_atual_base).toBe(98);
+    expect(computeLotBalance(localLot, [localMovement], new Set([gesture.client_tx_id]))).toBe(98);
+    expect(computeLotBalance(localLot, [localMovement], new Set())).toBe(98);
+    expect((await db.queue_ops.get(movement.client_op_id))?.record).toEqual(movement.record);
     respondWith([{ op_id: movement.client_op_id, status: "REJECTED", reason_code: "DB_57014" }]);
     await processGesture(await loadGesture(gesture.client_tx_id));
     expect(await db.queue_ops.get(movement.client_op_id)).toMatchObject({ sync_state: "REJECTED" });

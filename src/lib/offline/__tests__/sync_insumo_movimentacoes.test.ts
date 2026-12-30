@@ -21,7 +21,11 @@ vi.mock("@/lib/supabase", () => ({
   supabase: {
     from: vi.fn(() => ({
       select: vi.fn(() => ({
-        eq: vi.fn().mockResolvedValue({ data: [], error: null }),
+        eq: () => ({
+          order: () => ({
+            range: async () => ({ data: [], error: null }),
+          }),
+        }),
       })),
     })),
     auth: {

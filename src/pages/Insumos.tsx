@@ -932,6 +932,17 @@ function Insumos({
     );
   }
 
+  function renderTotals(field: "saldo" | "entradas" | "saidas") {
+    if (!filteredTotals.size) return "—";
+    const sign = { saldo: "", entradas: "+", saidas: "-" }[field];
+    return Array.from(filteredTotals, ([unit, totals]) => (
+      <span className="block" key={unit}>
+        {sign}
+        {formatNumber(totals[field])} {unit}
+      </span>
+    ));
+  }
+
   return (
     <div className="space-y-5">
       <PageIntro
@@ -1031,22 +1042,20 @@ function Insumos({
           <div className="grid gap-3 md:grid-cols-4">
             <div className="rounded-md border border-border/70 px-3 py-2">
               <p className="text-xs text-muted-foreground">Saldo filtrado</p>
-              <p className="text-lg font-semibold">
-                {formatNumber(filteredTotals.saldo)}
-              </p>
+              <p className="text-lg font-semibold">{renderTotals("saldo")}</p>
             </div>
             <div className="rounded-md border border-border/70 px-3 py-2">
               <p className="text-xs text-muted-foreground">
                 Entradas no periodo
               </p>
               <p className="text-lg font-semibold text-emerald-700">
-                +{formatNumber(filteredTotals.entradas)}
+                {renderTotals("entradas")}
               </p>
             </div>
             <div className="rounded-md border border-border/70 px-3 py-2">
               <p className="text-xs text-muted-foreground">Saidas no periodo</p>
               <p className="text-lg font-semibold text-red-700">
-                -{formatNumber(filteredTotals.saidas)}
+                {renderTotals("saidas")}
               </p>
             </div>
             <div className="rounded-md border border-border/70 px-3 py-2">

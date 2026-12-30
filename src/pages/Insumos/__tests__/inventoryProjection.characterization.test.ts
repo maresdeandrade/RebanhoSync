@@ -87,10 +87,19 @@ const before = legacyProjection(
 );
 const current = (snapshot: Snapshot | null, filters: Partial<Filters> = {}) => {
   const selected = { ...all, ...filters };
-  return buildInventoryViewModel(
+  const view = buildInventoryViewModel(
     buildInventoryProjection(snapshot, selected, referenceTimeMs),
     selected,
   );
+  // Compare legacy numeric results only in this characterization harness.
+  // The page and unit-specific tests use the separate groups.
+  const filteredTotals = { saldo: 0, entradas: 0, saidas: 0 };
+  for (const group of view.filteredTotals.values()) {
+    filteredTotals.saldo += group.saldo;
+    filteredTotals.entradas += group.entradas;
+    filteredTotals.saidas += group.saidas;
+  }
+  return { ...view, filteredTotals };
 };
 afterEach(() => vi.restoreAllMocks());
 

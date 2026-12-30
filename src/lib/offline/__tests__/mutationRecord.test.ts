@@ -19,6 +19,12 @@ describe("normalizeTableMutationRecord", () => {
     });
   });
 
+  it("keeps the stock reservation marker out of the remote record", () => {
+    const local = { id: "movement", local_stock_reserved: true };
+    expect(normalizeTableMutationRecord("insumo_movimentacoes", local)).toEqual({ id: "movement" });
+    expect(local.local_stock_reserved).toBe(true);
+  });
+
   it("keeps unrelated tables untouched", () => {
     const normalized = normalizeTableMutationRecord("animais", {
       id: "animal-1",
