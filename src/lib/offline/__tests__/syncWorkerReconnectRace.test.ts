@@ -55,9 +55,10 @@ vi.mock("@/lib/telemetry/pilotMetrics", () => ({
   trackPilotMetric: vi.fn(async () => undefined),
 }));
 
+import { pullDataForFarm } from "../pull";
 import { db } from "../db";
 import { seedLocalOwner } from "./ownershipTestFixture";
-import { startSyncWorker, stopSyncWorker } from "../syncWorker";
+import { drainReconciliationObligations, startSyncWorker, stopSyncWorker } from "../syncWorker";
 import type { Gesture, Operation } from "../types";
 
 async function seedNetworkRetry() {
@@ -170,6 +171,34 @@ describe("B02 — reconnect retry race", () => {
       db.queue_rejections.clear(),
       db.sync_reconcile_obligations.clear(),
     ]);
+  });
+
+  it("refreshes inventory on reconnect even without local writes and retries failed reads", async () => {
+    const farm = "farm-reconnect-race";
+    mocks.activeFarmId = farm;
+    const pull = vi.mocked(pullDataForFarm);
+    pull.mockClear();
+    let fail = true;
+    pull.mockImplementation(async (_, tables) => {
+      if (fail && tables?.includes("insumo_lotes")) throw new Error("offline");
+    });
+    window.dispatchEvent(new Event("online"));
+    await vi.waitFor(() => {
+      expect(pull).toHaveBeenCalledWith(
+        farm,
+        expect.arrayContaining(["insumos", "insumo_apresentacoes", "insumo_lotes", "insumo_movimentacoes"]),
+        expect.objectContaining({ reconciliation: expect.any(Object) }),
+      );
+    });
+    await vi.waitFor(async () => {
+      expect(await db.sync_reconcile_obligations.get(farm + ":factual")).toBeDefined();
+    });
+    fail = false;
+    await drainReconciliationObligations(farm);
+    await vi.waitFor(async () => {
+      expect(await db.sync_reconcile_obligations.count()).toBe(0);
+    });
+    expect(pull.mock.calls.filter(([, tables]) => tables?.includes("insumo_lotes"))).toHaveLength(2);
   });
 
   it.each([429, 503])(

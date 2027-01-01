@@ -1508,6 +1508,8 @@ export interface InsumoLote {
 }
 
 export interface InsumoMovimentacao {
+  /** Only stored in Dexie when retry already debited the local lot. */
+  local_stock_reserved?: true;
   id: string;
   fazenda_id: string;
   insumo_id: string;

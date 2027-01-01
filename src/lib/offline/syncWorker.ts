@@ -681,6 +681,10 @@ function sanitaryInventoryReservationReconciliation(fazendaId: string): NonNulla
       const confirmed = new Set((results.insumo_movimentacoes ?? []).filter(isRecord).map(row => row.client_op_id));
       // A concurrent ACK can remove its queue row after the HTTP snapshot.
       // Persisted local movements survive ACK; use those effects, not queue presence.
+      // Terminal reservations are rebased in the shared farm pull transaction.
+      for (const op of await db.queue_ops.toArray()) {
+        if (op.sync_state === "REJECTED") confirmed.add(op.client_op_id);
+      }
       const reserved = unconfirmedSanitaryInventoryReservations(
         await db.state_insumo_movimentacoes.where("fazenda_id").equals(fazendaId).toArray(), confirmed);
       for (const lot of (results.insumo_lotes ?? []).filter(isRecord)) {
@@ -896,7 +900,18 @@ async function wakeUpDurableSyncWork() {
   }
   const farm = getActiveFarmId();
   if (farm) {
-    await upsertReconciliationObligations([{ fazendaId: farm, scope: "lot-pasture-current" }]);
+    // A peer may have changed stock while this device had no pending writes.
+    // Merge with any factual ACK atomically so neither refresh loses tables.
+    await db.transaction("rw", db.sync_reconcile_obligations, () =>
+      upsertReconciliationObligations([
+        { fazendaId: farm, scope: "lot-pasture-current" },
+        {
+          fazendaId: farm,
+          scope: "factual",
+          tables: ["insumos", "insumo_apresentacoes", "insumo_lotes", "insumo_movimentacoes"],
+        },
+      ]),
+    );
     lotPastureRefreshScheduledAt.set(farm, Date.now());
     await drainReconciliationObligations(farm);
   }
@@ -2950,7 +2965,7 @@ export async function processGesture(gesture: Gesture) {
           refreshTables.add("agenda_itens");
           refreshTables.add("fazenda_sanidade_config");
         }
-        if (remoteTablesTouched.has("insumo_movimentacoes")) {
+        if (remoteTablesTouched.has("insumo_movimentacoes") || remoteTablesTouched.has("insumo_lotes")) {
           refreshTables.add("insumo_lotes");
           refreshTables.add("insumo_movimentacoes");
         }

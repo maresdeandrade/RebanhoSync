@@ -8,6 +8,13 @@ import type {
   InsumoUnidadeBaseEnum,
 } from "@/lib/offline/types";
 
+export function isInventoryReservationMaterialized(
+  movement: Pick<InsumoMovimentacao, "tipo" | "payload" | "local_stock_reserved">,
+): boolean {
+  return movement.tipo === "consumo_sanitario" &&
+    (movement.local_stock_reserved === true || movement.payload?.source === "sanitary_agenda_execution_v2");
+}
+
 export type InventoryConsumptionDecision =
   | "eligible_manual_consumption_source"
   | "needs_presentation_conversion"

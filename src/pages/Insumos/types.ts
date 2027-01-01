@@ -139,7 +139,10 @@ export type InventoryProjection = {
 };
 export type InventoryViewModel = InventoryProjection & {
   filteredLotRows: LotRow[];
-  filteredTotals: { saldo: number; entradas: number; saidas: number };
+  filteredTotals: Map<
+    string,
+    { saldo: number; entradas: number; saidas: number }
+  >;
   filteredResupplyTotals: {
     configured: number;
     warning: number;

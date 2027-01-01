@@ -1,3 +1,4 @@
+import { isInventoryReservationMaterialized } from "@/lib/inventory/inventoryContracts";
 import { supabase } from "@/lib/supabase";
 import { recomputeSanitaryComplianceAfterPullV2 } from "@/lib/sanitario/compliance/sanitaryComplianceV2";
 import { isSanitaryEvidenceOperation } from "./sanitaryFoundationRecovery";
@@ -356,9 +357,16 @@ function getMovementPendingCandidates(operation: Operation) {
 async function getPendingRecordIds(
   remoteTables: readonly string[],
   fazendaId: string,
+  results: Record<string, unknown[]>,
   reconciled = new Set<string>() as ReadonlySet<string>,
 ) {
   const protectedTables = new Set(remoteTables);
+  const stockLots = new Map((results.insumo_lotes ?? []).map(value => {
+    const lot = value as RemoteRow;
+    return [lot.id, lot] as const;
+  }));
+  const confirmedStockIds = new Set((results.insumo_movimentacoes ?? [])
+    .map(row => (row as RemoteRow).client_op_id));
   const pendingIds = new Map<string, Set<string>>();
   if (protectedTables.size === 0) return pendingIds;
 
@@ -389,6 +397,31 @@ async function getPendingRecordIds(
       const remoteTable = getRemoteTableName(candidate.table);
       if (!protectedTables.has(remoteTable)) continue;
       if (candidate.record?.fazenda_id !== fazendaId) continue;
+      // A lost ACK can leave a movement in the queue after its delta has
+      // reached the server. Keep its lot and ledger together until replay.
+      if (remoteTable === "insumo_movimentacoes" && protectedTables.has("insumo_lotes") &&
+          typeof candidate.record.insumo_lote_id === "string") {
+        const lotId = candidate.record.insumo_lote_id;
+        if (operation.sync_state === "REJECTED") {
+          // Preserve only the remaining local effect. A terminal envelope must
+          // never hide confirmed movements from peers on the same lot.
+          const local = typeof candidate.record.id === "string"
+            ? await db.state_insumo_movimentacoes.get(candidate.record.id)
+            : undefined;
+          if (!local || local.deleted_at || local.fazenda_id !== fazendaId ||
+              local.client_op_id !== operation.client_op_id || local.insumo_lote_id !== lotId) continue;
+          const remoteLot = stockLots.get(lotId);
+          if (remoteLot && !confirmedStockIds.has(local.client_op_id) && isInventoryReservationMaterialized(local)) {
+            if (!Number.isFinite(local.quantidade_base) || local.quantidade_base <= 0)
+              throw new Error("SANITARIO_INVENTORY_PENDING_QUANTITY_INVALID");
+            remoteLot.saldo_atual_base = Math.max(0, Number(remoteLot.saldo_atual_base) - local.quantidade_base);
+          }
+        } else {
+          const lots = pendingIds.get("insumo_lotes") ?? new Set<string>();
+          lots.add(lotId);
+          pendingIds.set("insumo_lotes", lots);
+        }
+      }
       const id = pendingRecordId(remoteTable, candidate.record);
       if (typeof id !== "string") continue;
       const ids = pendingIds.get(remoteTable) ?? new Set<string>();
@@ -641,11 +674,13 @@ function protectPendingRecordRows(
   rows: RemoteRow[],
   pendingRecordIds: ReadonlyMap<string, ReadonlySet<string>>,
 ) {
+  const pendingLots = remoteTable === "insumo_movimentacoes" ? pendingRecordIds.get("insumo_lotes") : undefined;
   const ids = pendingRecordIds.get(remoteTable);
-  if (!ids || ids.size === 0) return { rows, skipped: false };
+  if (!ids?.size && !pendingLots?.size) return { rows, skipped: false };
   const safeRows = rows.filter((row) => {
+    if (pendingLots?.has(String(row.insumo_lote_id))) return false;
     const id = pendingRecordId(remoteTable, row);
-    return typeof id !== "string" || !ids.has(id);
+    return typeof id !== "string" || !ids?.has(id);
   });
   return { rows: safeRows, skipped: safeRows.length !== rows.length };
 }
@@ -706,6 +741,7 @@ async function writeFarmPullStore(
   pendingRows: RemoteRow[],
   mode: PullMode,
   fazendaId: string,
+  pendingLots?: ReadonlySet<string>,
 ) {
   const { remote, local } = update;
   const store = db.table(local);
@@ -721,6 +757,8 @@ async function writeFarmPullStore(
       .filter(
         (row) =>
           row.fazenda_id === fazendaId &&
+          !(remote === "insumo_lotes" && pendingLots?.has(row.id)) &&
+          !(remote === "insumo_movimentacoes" && pendingLots?.has(row.insumo_lote_id)) &&
           (remote !== "pasto_ocupacoes" || (row.status === "aberta" && !row.deleted_at)) &&
           !pendingKeys.has(JSON.stringify(getLocalPrimaryKey(local, row))),
       )
@@ -954,6 +992,7 @@ async function applyFarmPull(
   const pendingRecordIds = await getPendingRecordIds(
     remoteTables,
     fazendaId,
+    results,
     reconciled,
   );
   const pendingLocalRows = await getPendingLocalRows(storesToUpdate, modes);
@@ -970,6 +1009,7 @@ async function applyFarmPull(
       pendingLocalRows.get(update.remote) ?? [],
       modes.get(update.remote)!,
       fazendaId,
+      pendingRecordIds.get("insumo_lotes"),
     );
   }
 }
@@ -979,6 +1019,7 @@ async function writeMergeResults(
   results: Record<string, RemoteRow[]>,
   cursorUpdates: CursorUpdate[],
   fazendaId: string,
+  inventoryBefore?: string,
 ) {
   const storeNames = storesToUpdate.map((s) => s.local);
   const transactionStores = hasPullCursorStore()
@@ -986,12 +1027,13 @@ async function writeMergeResults(
     : [...storeNames, "queue_ops", "queue_gestures", "queue_rejections"];
 
   await db.transaction("rw", transactionStores, async () => {
+    await assertInventoryVersionUnchanged(fazendaId, inventoryBefore);
     if (storesToUpdate.some(({ remote }) => remote === "pasto_ocupacoes")) {
       await assertNoPendingPastureOccupancyConflict(fazendaId, results.pasto_ocupacoes ?? []);
     }
     const protectsFactualRows = storesToUpdate.some(({ remote }) => PENDING_FACTUAL_REMOTE_TABLES.has(remote));
     const pendingEventIds = protectsFactualRows ? await getPendingFactualEventIds() : new Set<string>();
-    const pendingRecordIds = await getPendingRecordIds(storesToUpdate.map(({ remote }) => remote), fazendaId);
+    const pendingRecordIds = await getPendingRecordIds(storesToUpdate.map(({ remote }) => remote), fazendaId, results);
     const { effectiveResults, cursorBlockedTables } = prepareMergeResults(
       storesToUpdate,
       results,
@@ -1104,8 +1146,13 @@ function validateRequiredAnimalSnapshot(
 
 type FarmPullQuery = ReturnType<ReturnType<typeof supabase.from>["select"]>;
 
-async function fetchFarmPullRows(query: FarmPullQuery, table: string, reconciliation: boolean) {
-  if (!["eventos", "eventos_movimentacao"].includes(table) && (!reconciliation || !["insumo_movimentacoes", "insumo_lotes"].includes(table))) return await query;
+const pagedFarmTables = new Set([
+  "eventos", "eventos_movimentacao", "insumos", "insumo_apresentacoes",
+  "insumo_movimentacoes", "insumo_lotes",
+]);
+
+async function fetchFarmPullRows(query: FarmPullQuery, table: string) {
+  if (!pagedFarmTables.has(table)) return await query;
   const rows: unknown[] = [];
   query = query.order(table === "eventos_movimentacao" ? "evento_id" : "id");
   for (let offset = 0; ; offset += 1000) {
@@ -1114,6 +1161,39 @@ async function fetchFarmPullRows(query: FarmPullQuery, table: string, reconcilia
     rows.push(...(data ?? []));
     if ((data?.length ?? 0) < 1000) return { data: rows, error: null };
   }
+}
+
+async function assertInventoryLedgerUnchanged(farm: string, movements: unknown[]) {
+  // The append-only ledger and the lot balance are committed together in
+  // Postgres. Fence the separate REST reads before writing either to Dexie.
+  const check = supabase.from("insumo_movimentacoes").select("id").eq("fazenda_id", farm);
+  const { data, error } = await fetchFarmPullRows(check, "insumo_movimentacoes");
+  if (error) throw error;
+  const before = movements as RemoteRow[];
+  const after = data as RemoteRow[];
+  if (before.length !== after.length || before.some((row, i) => row.id !== after[i].id)) {
+    throw new Error("INVENTORY_SNAPSHOT_CHANGED");
+  }
+}
+
+async function readInventoryVersion(farm: string) {
+  return db.transaction("r", db.state_insumo_movimentacoes, db.queue_ops, () => inventoryReadVersion(farm));
+}
+
+async function assertInventoryVersionUnchanged(farm: string, before: string | undefined) {
+  if (before !== undefined && before !== await inventoryReadVersion(farm)) {
+    throw new Error("INVENTORY_SNAPSHOT_CHANGED");
+  }
+}
+
+async function inventoryReadVersion(farm: string) {
+  const [ids, ops] = await Promise.all([
+    db.state_insumo_movimentacoes.where("fazenda_id").equals(farm).primaryKeys(),
+    db.queue_ops.toArray(),
+  ]);
+  const pending = ops.filter(op => op.record?.fazenda_id === farm &&
+    getRemoteTableName(op.table) === "insumo_movimentacoes").map(op => [op.client_op_id, op.sync_state]);
+  return JSON.stringify([ids, pending]);
 }
 
 export const pullDataForFarm = async (
@@ -1154,10 +1234,16 @@ export const pullDataForFarm = async (
     results.pasto_ocupacoes = snapshot.ocupacoes;
   }
 
-  for (const remoteTable of new Set([
-    ...remoteTables,
-    ...Object.keys(options.observations ?? {}),
-  ])) {
+  const pairedInventory = remoteTables.includes("insumo_lotes") && remoteTables.includes("insumo_movimentacoes");
+  const inventoryBefore = pairedInventory
+    ? await readInventoryVersion(fazenda_id)
+    : undefined;
+  const reads = new Set([...remoteTables, ...Object.keys(options.observations ?? {})]);
+  if (pairedInventory) {
+    reads.delete("insumo_lotes");
+    reads.add("insumo_lotes");
+  }
+  for (const remoteTable of reads) {
     if (hasLotPasture && (remoteTable === "lotes" || remoteTable === "pasto_ocupacoes")) continue;
     let query = supabase
       .from(remoteTable)
@@ -1165,7 +1251,7 @@ export const pullDataForFarm = async (
       .eq("fazenda_id", fazenda_id); // includes tombstones via deleted_at
     const observation = options.observations?.[remoteTable];
     if (observation) query = query.in(observation.key, observation.ids);
-    const { data, error } = await fetchFarmPullRows(query, remoteTable, Boolean(options.reconciliation));
+    const { data, error } = await fetchFarmPullRows(query, remoteTable);
 
     if (error) {
       console.error(`[pull] Error pulling ${remoteTable}:`, error);
@@ -1175,6 +1261,7 @@ export const pullDataForFarm = async (
     results[remoteTable] = data ?? [];
   }
 
+  if (pairedInventory) await assertInventoryLedgerUnchanged(fazenda_id, results.insumo_movimentacoes);
   validateRequiredAnimalSnapshot(fazenda_id, results, options);
 
   // 2. Determine valid local stores involved
@@ -1221,6 +1308,8 @@ export const pullDataForFarm = async (
       const occupations = await db.state_pasto_ocupacoes.where("fazenda_id").equals(fazenda_id).toArray();
       if (JSON.stringify(lots) !== JSON.stringify(localBefore.lotes) || JSON.stringify(occupations) !== JSON.stringify(localBefore.ocupacoes)) throw new Error("LOT_PASTURE_LOCAL_SNAPSHOT_CHANGED");
     }
+    // An ACK may have removed a pending op since the remote reads started.
+    await assertInventoryVersionUnchanged(fazenda_id, inventoryBefore);
     const reconciled =
       (await options.reconciliation?.select(results)) ?? new Set<string>();
     await applyFarmPull(
@@ -1771,6 +1860,7 @@ export const pullSanitarioV2CutoverState = async (fazendaId: string) => {
   const results: Record<string, RemoteRow[]> = {};
   const cursorUpdates: CursorUpdate[] = [];
 
+  const inventoryBefore = await readInventoryVersion(fazendaId);
   for (const remoteTable of orderedTables) {
     const localStore = getLocalStoreName(remoteTable);
     const cursorKey = buildPullCursorKey(remoteTable, "fazenda", fazendaId);
@@ -1778,6 +1868,12 @@ export const pullSanitarioV2CutoverState = async (fazendaId: string) => {
       .from(remoteTable)
       .select("*")
       .eq("fazenda_id", fazendaId);
+    if (remoteTable === "insumo_movimentacoes" || remoteTable === "insumo_lotes") {
+      const { data, error } = await fetchFarmPullRows(baseQuery, remoteTable);
+      if (error) throw error;
+      results[remoteTable] = (data ?? []) as RemoteRow[];
+      continue;
+    }
     const query =
       remoteTable === "eventos_animais"
         ? baseQuery
@@ -1798,6 +1894,7 @@ export const pullSanitarioV2CutoverState = async (fazendaId: string) => {
     }
   }
 
+  await assertInventoryLedgerUnchanged(fazendaId, results.insumo_movimentacoes);
   await writeMergeResults(
     orderedTables.map((remote) => ({
       remote,
@@ -1806,6 +1903,7 @@ export const pullSanitarioV2CutoverState = async (fazendaId: string) => {
     results,
     cursorUpdates,
     fazendaId,
+    inventoryBefore,
   );
 
   return recomputeSanitaryComplianceAfterPullV2({ fazendaId });

@@ -1,4 +1,4 @@
-import { projectInventoryLotBalance } from "@/lib/inventory/inventoryContracts";
+import { isInventoryReservationMaterialized, projectInventoryLotBalance } from "@/lib/inventory/inventoryContracts";
 import {
   evaluateInventoryResupply,
   parseInventoryResupplyPolicy,
@@ -115,8 +115,12 @@ export function computeLotBalance(
   const pendingMovements = movements.filter(
     (movement) =>
       movement.insumo_lote_id === lot.id &&
+      !isInventoryReservationMaterialized(movement) &&
       movement.client_tx_id &&
-      pendingTxIds.has(movement.client_tx_id),
+      // The ACK clears the queue before the lot and its ledger are replaced.
+      // Generic local inserts have client metadata only until that paired pull.
+      (pendingTxIds.has(movement.client_tx_id) ||
+        (movement.client_recorded_at && !movement.server_received_at)),
   );
 
   return projectInventoryLotBalance({
@@ -213,14 +217,19 @@ export function buildInventoryViewModel(
       selectedType === ALL_TYPES_VALUE || insumo?.tipo === selectedType;
     return categoryMatches && typeMatches;
   });
-  const filteredTotals = filteredLotRows.reduce(
-    (totals, row) => ({
-      saldo: totals.saldo + row.saldoOperacional,
-      entradas: totals.entradas + row.movimentoPeriodo.entradas,
-      saidas: totals.saidas + row.movimentoPeriodo.saidas,
-    }),
-    { saldo: 0, entradas: 0, saidas: 0 },
-  );
+  const filteredTotals: InventoryViewModel["filteredTotals"] = new Map();
+  for (const row of filteredLotRows) {
+    const unit = row.lot.unidade_base;
+    const totals = filteredTotals.get(unit) ?? {
+      saldo: 0,
+      entradas: 0,
+      saidas: 0,
+    };
+    totals.saldo += row.saldoOperacional;
+    totals.entradas += row.movimentoPeriodo.entradas;
+    totals.saidas += row.movimentoPeriodo.saidas;
+    filteredTotals.set(unit, totals);
+  }
   const filteredResupplyTotals = (() => {
     const byInsumo = new Map<string, InventoryResupplyEvaluation>();
     for (const row of filteredLotRows) {

@@ -5,6 +5,8 @@ export function normalizeTableMutationRecord(
 ): Record<string, unknown> {
   const normalized = { ...record };
 
+  if (table === "insumo_movimentacoes") delete normalized.local_stock_reserved;
+
   if (table !== "fazenda_sanidade_config") {
     return normalized;
   }
